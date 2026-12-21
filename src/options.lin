@@ -9,6 +9,12 @@ pub const MAX_CHANNELS: I64 = 16
 /// Default application protocol identifier (`"LIN1"`).
 pub const DEFAULT_PROTOCOL_ID: U32 = 0x4C494E31u32
 
+// Largest IPv4 UDP payload is 65507 bytes. Receive with a full-size buffer so
+// oversize datagrams are observed in full and rejected identically on Unix and
+// Windows (Windows `recvfrom` fails with WSAEMSGSIZE instead of truncating).
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-038
+const UDP_RECV_BUF_BYTES: I64 = 65535
+
 /// Delivery semantics of one channel slot.
 pub enum ChannelKind {
 	/// Best-effort delivery with no ordering or deduplication.

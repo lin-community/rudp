@@ -197,7 +197,7 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 - **No message fragmentation**: a single application message must be `<= maxDatagramBytes - 22` bytes (default 1178); larger messages return `TooLarge`.
 - **Channel layout must match**: both endpoints must use identical `channels` and `protocolId`; mismatch is denied during handshake via `ChannelLayoutHash`.
 - **Blocking + timeout socket model**: `std.net` is blocking; `Poll` waits at least 1 ms to drain after the first packet, and `UdpSocket.RecvFrom` cannot distinguish timeout from error (both return `Err("udp recvfrom failed")`; counted as `recvErrors`, upstream lin issue #30). Set read timeout is always at least 1 ms (`SetReadTimeoutMs(0)` would block forever).
-- **Datagram truncation**: `RecvFrom(maxDatagramBytes + 1)` is used so oversize datagrams are detected and counted as malformed when received with more bytes than `maxDatagramBytes`.
+- **Oversized datagram handling**: sockets receive with a 65535-byte buffer so any IPv4 UDP datagram is observed in full; packets larger than `maxDatagramBytes` are dropped and counted in `droppedMalformed` consistently on Unix and Windows (Windows `RecvFrom` returns `WSAEMSGSIZE` instead of truncating when the buffer is too small).
 - **Math/formatting note**: quantization does not use `core.math.Sqrt` (upstream #28); tests avoid `F64.ToString()` exponent formatting issues on Linux (upstream #27).
 
 ## Performance

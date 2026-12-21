@@ -82,7 +82,8 @@ def RudpServer {
 				1
 			}
 			self.sock.SetReadTimeoutMs(wait)
-			match self.sock.RecvFrom(maxBytes + 1) {
+			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-038 (Windows WSAEMSGSIZE on small buffer).
+			match self.sock.RecvFrom(UDP_RECV_BUF_BYTES) {
 				.Ok(pkt) => {
 					let nowMs = self.epoch.Elapsed().AsMillis()
 					let data = bytes.FromStringBytes(pkt.data)
