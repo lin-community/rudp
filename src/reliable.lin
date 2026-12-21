@@ -142,6 +142,12 @@ def ReliableSender {
 		}
 	}
 
+	/// Returns whether `msgId` is currently in the window and has already been sent at least once.
+	fun HasSent(self, msgId: U16) -> Bool {
+		let slot = msgId as I64 % RELIABLE_RING
+		self.used[slot] != 0 && self.slotIds[slot] == msgId && self.slotSent[slot] != 0
+	}
+
 	/// Marks `msgId` acknowledged, advances the window base, and refills from the backlog.
 	pub fun MarkAcked(var self, msgId: U16) {
 		let slot = msgId as I64 % RELIABLE_RING

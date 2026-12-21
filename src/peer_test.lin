@@ -1,0 +1,307 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+fun PeerTestBytes(n: I64, fill: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(fill as U8)
+		i += 1
+	}
+	out
+}
+
+fun PeerTestDeliver(wire: List[U8], opts: RudpOptions, var to: Peer, nowMs: I64) -> List[struct(I64, List[U8])] {
+	let out: List[struct(I64, List[U8])] = []
+	match DecodePacket(wire, opts.channels) {
+		.Ok(p) => {
+			let got = to.OnPacket(p, nowMs)
+			var i: I64 = 0
+			for i < got.Len() {
+				out.Push(got[i])
+				i += 1
+			}
+		}
+		.Err(_) => {}
+	}
+	out
+}
+
+@Test
+fun TestPeerUnreliableDelivery(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var b = Peer.New(opts, 1 as U32, "127.0.0.1", 9001, 0)
+	match a.QueueSend(1, bytes.FromStringBytes("hello")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let pkts = a.BuildOutgoing(0)
+	t.Equal(pkts.Len(), 1)
+	var delivered = PeerTestDeliver(pkts[0], opts, var b, 0)
+	t.Equal(delivered.Len(), 1)
+	if delivered.Len() == 1 {
+		t.Equal(delivered[0].0, 1)
+		t.Equal(bytes.ToStringBytes(delivered[0].1), "hello")
+	}
+	// Unreliable queue is cleared after BuildOutgoing; no duplicate next tick.
+	let pkts2 = a.BuildOutgoing(1)
+	t.Equal(pkts2.Len(), 0)
+}
+
+@Test
+fun TestPeerReliableOrderedNoLoss(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var b = Peer.New(opts, 1 as U32, "127.0.0.1", 9001, 0)
+	var i: I64 = 0
+	for i < 100 {
+		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		match a.QueueSend(0, d) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	var received: List[I64] = []
+	var now: I64 = 0
+	var tick: I64 = 0
+	for tick < 40 && received.Len() < 100 {
+		let outA = a.BuildOutgoing(now)
+		var k: I64 = 0
+		for k < outA.Len() {
+			let got = PeerTestDeliver(outA[k], opts, var b, now)
+			var g: I64 = 0
+			for g < got.Len() {
+				if got[g].1.Len() == 2 {
+					let v = got[g].1[0] as I64 << 8 | got[g].1[1] as I64
+					received.Push(v)
+				}
+				g += 1
+			}
+			k += 1
+		}
+		let outB = b.BuildOutgoing(now)
+		var j: I64 = 0
+		for j < outB.Len() {
+			_ = PeerTestDeliver(outB[j], opts, var a, now)
+			j += 1
+		}
+		now += 10
+		tick += 1
+	}
+	t.Equal(received.Len(), 100)
+	var idx: I64 = 0
+	for idx < received.Len() {
+		t.Equal(received[idx], idx)
+		idx += 1
+	}
+	t.Equal(a.Stats().pendingReliable, 0)
+}
+
+@Test
+fun TestPeerPacking(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var i: I64 = 0
+	for i < 30 {
+		match a.QueueSend(0, PeerTestBytes(100, i)) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	let pkts = a.BuildOutgoing(0)
+	t.Equal(pkts.Len(), 3)
+	var totalRecords: I64 = 0
+	var p: I64 = 0
+	for p < pkts.Len() {
+		t.Assert(pkts[p].Len() <= 1200, "packet must fit maxDatagramBytes")
+		match DecodePacket(pkts[p], opts.channels) {
+			.Ok(.Payload{ records: rs }) => {
+				t.Assert(rs.Len() <= 11, "each packet holds at most 11 records of 100B")
+				totalRecords += rs.Len()
+			}
+			.Ok(_) => t.Fail("expected payload packet")
+			.Err(e) => t.Fail("decode failed: " + e.ToString())
+		}
+		p += 1
+	}
+	t.Equal(totalRecords, 30)
+}
+
+@Test
+fun TestPeerMaxPacketsPerUpdate(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	opts.maxMessagesPerPacket = 2
+	opts.maxPacketsPerUpdate = 1
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var i: I64 = 0
+	for i < 5 {
+		match a.QueueSend(1, bytes.FromStringBytes("u" + I64ToString(i))) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	let pkts = a.BuildOutgoing(0)
+	t.Equal(pkts.Len(), 1)
+	match DecodePacket(pkts[0], opts.channels) {
+		.Ok(.Payload{ records: rs }) => t.Equal(rs.Len(), 2)
+		.Ok(_) => t.Fail("expected payload")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(a.Stats().droppedUnreliableOverflow, 3)
+	let pkts2 = a.BuildOutgoing(1)
+	t.Equal(pkts2.Len(), 0)
+}
+
+@Test
+fun TestPeerKeepAlive(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	t.Equal(a.BuildOutgoing(0).Len(), 0)
+	t.Equal(a.BuildOutgoing(249).Len(), 0)
+	let ka = a.BuildOutgoing(250)
+	t.Equal(ka.Len(), 1)
+	match DecodePacket(ka[0], opts.channels) {
+		.Ok(.KeepAlive{ header: h }) => {
+			t.Equal(h.connId, 1 as U32)
+		}
+		.Ok(_) => t.Fail("expected keepalive")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Receiving a Payload forces a packet on the very next BuildOutgoing even if idle timer is not due.
+	let opts2 = RudpOptions.Default()
+	var sender = Peer.New(opts2, 2 as U32, "127.0.0.1", 9000, 0)
+	var receiver = Peer.New(opts2, 2 as U32, "127.0.0.1", 9001, 0)
+	// Set receiver's last send time to now via an idle keepalive at t=1000.
+	let receiverKa = receiver.BuildOutgoing(1000)
+	t.Equal(receiverKa.Len(), 1)
+	match sender.QueueSend(1, bytes.FromStringBytes("x")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let sp = sender.BuildOutgoing(1000)
+	t.Equal(sp.Len(), 1)
+	let delivered = PeerTestDeliver(sp[0], opts2, var receiver, 1000)
+	t.Equal(delivered.Len(), 1)
+	let ack = receiver.BuildOutgoing(1000)
+	t.Assert(ack.Len() >= 1, "receiving payload must force next BuildOutgoing to emit a packet")
+}
+
+@Test
+fun TestPeerTooLarge(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	match a.QueueSend(0, PeerTestBytes(1179, 1)) {
+		.Ok(_) => t.Fail("1179 bytes must be TooLarge")
+		.Err(e) => {
+			match e.kind {
+				.TooLarge => {}
+				_ => t.Fail("expected TooLarge")
+			}
+		}
+	}
+	match a.QueueSend(0, PeerTestBytes(1178, 1)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("1178 bytes should be accepted: " + e.ToString())
+	}
+}
+
+@Test
+fun TestPeerInvalidChannel(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	match a.QueueSend(-1, bytes.FromStringBytes("x")) {
+		.Ok(_) => t.Fail("negative channel must fail")
+		.Err(e) => {
+			match e.kind {
+				.InvalidChannel => {}
+				_ => t.Fail("expected InvalidChannel")
+			}
+		}
+	}
+	match a.QueueSend(2, bytes.FromStringBytes("x")) {
+		.Ok(_) => t.Fail("channel 2 must fail with 2 channels")
+		.Err(e) => {
+			match e.kind {
+				.InvalidChannel => {}
+				_ => t.Fail("expected InvalidChannel")
+			}
+		}
+	}
+}
+
+@Test
+fun TestPeerRateLimit(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var deliveredCount: I64 = 0
+	var i: I64 = 0
+	for i < 100 {
+		let h = ConnHeader{
+			connId: 1 as U32
+			seq: i as U16
+			ack: 0 as U16
+			ackBits: 0 as U32
+			hasAck: false
+		}
+		let recs: List[MessageRecord] = [MessageRecord{ channel: 1; msgId: 0 as U16; data: bytes.FromStringBytes("x") }]
+		let p = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
+		let got = a.OnPacket(p, 0)
+		deliveredCount += got.Len()
+		i += 1
+	}
+	t.Equal(deliveredCount, 64)
+	t.Equal(a.Stats().droppedRateLimited, 36)
+}
+
+@Test
+fun TestPeerTimeout(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	t.Assert(!a.IsTimedOut(9999), "not timed out before timeoutMs")
+	t.Assert(a.IsTimedOut(10000), "timed out at timeoutMs")
+	let h = ConnHeader{
+		connId: 1 as U32
+		seq: 0 as U16
+		ack: 0 as U16
+		ackBits: 0 as U32
+		hasAck: false
+	}
+	let recs: List[MessageRecord] = [MessageRecord{ channel: 1; msgId: 0 as U16; data: bytes.FromStringBytes("x") }]
+	let p = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
+	_ = a.OnPacket(p, 5000)
+	t.Assert(!a.IsTimedOut(14999), "lastRecv refreshed at 5000")
+	t.Assert(a.IsTimedOut(15000), "timed out 10000ms after lastRecv")
+}
+
+@Test
+fun TestPeerRttFromAcks(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var a = Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var b = Peer.New(opts, 1 as U32, "127.0.0.1", 9001, 0)
+	match a.QueueSend(0, bytes.FromStringBytes("ping")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let outA = a.BuildOutgoing(0)
+	t.Equal(outA.Len(), 1)
+	// 25 ms one-way: deliver at 25, ack leaves at 25, arrives at 50.
+	let got = PeerTestDeliver(outA[0], opts, var b, 25)
+	t.Equal(got.Len(), 1)
+	let outB = b.BuildOutgoing(25)
+	t.Assert(outB.Len() >= 1, "ack must be sent")
+	var j: I64 = 0
+	for j < outB.Len() {
+		_ = PeerTestDeliver(outB[j], opts, var a, 50)
+		j += 1
+	}
+	let st = a.Stats()
+	t.Assert(st.rttMs >= 45 && st.rttMs <= 55, "rttMs should be ~50, got " + I64ToString(st.rttMs))
+	t.Equal(a.Stats().pendingReliable, 0)
+	t.Assert(st.packetsAcked >= 1, "at least one packet acknowledged")
+}
