@@ -1,6 +1,6 @@
 [package]
 name = "rudp"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.19.2"
 entry = "src"
 description = "Pure-Lin reliable UDP session layer: stateless-cookie handshake, packet acks, reliable/unreliable channels, RTT/RTO, keepalive, rate limiting, quantization helpers, and a deterministic link simulator."
