@@ -1,0 +1,149 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun SeqTestVerdicts(t: ^testing.Test, got: RecvVerdict, expected: RecvVerdict, label: String) {
+	match got {
+		.Accept => {
+			match expected {
+				.Accept => {}
+				_ => t.Fail(label + ": expected Accept")
+			}
+		}
+		.Duplicate => {
+			match expected {
+				.Duplicate => {}
+				_ => t.Fail(label + ": expected Duplicate")
+			}
+		}
+		.TooOld => {
+			match expected {
+				.TooOld => {}
+				_ => t.Fail(label + ": expected TooOld")
+			}
+		}
+	}
+}
+
+@Test
+fun TestSeqGreaterVectors(t: ^testing.Test) {
+	t.Assert(SeqGreater(1 as U16, 0 as U16), "(1,0)=T")
+	t.Assert(SeqGreater(0 as U16, 65535 as U16), "(0,65535)=T")
+	t.Assert(!SeqGreater(65535 as U16, 0 as U16), "(65535,0)=F")
+	t.Assert(SeqGreater(32768 as U16, 0 as U16), "(32768,0)=T")
+	t.Assert(!SeqGreater(0 as U16, 32768 as U16), "(0,32768)=F")
+	t.Assert(!SeqGreater(32769 as U16, 0 as U16), "(32769,0)=F")
+	t.Assert(SeqGreater(0 as U16, 32769 as U16), "(0,32769)=T")
+	t.Assert(!SeqGreater(5 as U16, 5 as U16), "(5,5)=F")
+}
+
+@Test
+fun TestReceiveWindowSequence(t: ^testing.Test) {
+	var w = ReceiveWindow.New()
+	t.Assert(!w.HasAny(), "new window has no data")
+	var v = w.Observe(0 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 0")
+	t.Equal(w.Ack(), 0 as U16)
+	t.Equal(w.AckBits(), 0 as U32)
+	t.Assert(w.HasAny(), "window has data after first observe")
+	v = w.Observe(2 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 2")
+	t.Equal(w.Ack(), 2 as U16)
+	t.Equal(w.AckBits(), 0b10 as U32)
+	v = w.Observe(1 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 1")
+	t.Equal(w.AckBits(), 0b11 as U32)
+	v = w.Observe(1 as U16)
+	SeqTestVerdicts(t, v, .Duplicate, "observe 1 again")
+	v = w.Observe(2 as U16)
+	SeqTestVerdicts(t, v, .Duplicate, "observe 2 again")
+	v = w.Observe(40 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 40")
+	t.Equal(w.Ack(), 40 as U16)
+	t.Equal(w.AckBits(), 0 as U32)
+	v = w.Observe(7 as U16)
+	SeqTestVerdicts(t, v, .TooOld, "observe 7")
+	v = w.Observe(39 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 39")
+	t.Equal(w.AckBits(), 0b1 as U32)
+}
+
+@Test
+fun TestReceiveWindowWrap(t: ^testing.Test) {
+	var w = ReceiveWindow.New()
+	var v = w.Observe(65535 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 65535")
+	v = w.Observe(1 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 1")
+	t.Equal(w.Ack(), 1 as U16)
+	t.Equal(w.AckBits(), 0b10 as U32)
+	v = w.Observe(0 as U16)
+	SeqTestVerdicts(t, v, .Accept, "observe 0")
+	t.Equal(w.AckBits(), 0b11 as U32)
+}
+
+fun SeqTestRecordRing(var ring: SentRing, seq: U16, sentMs: I64) {
+	let refs: List[ReliableRef] = []
+	ring.Record(SentPacketInfo{
+		seq: seq
+		sentMs: sentMs
+		acked: false
+		reliableRefs: refs
+	})
+}
+
+@Test
+fun TestSentRingProcessAck(t: ^testing.Test) {
+	var ring = SentRing.New()
+	var s: I64 = 10
+	for s <= 20 {
+		SeqTestRecordRing(var ring, s as U16, s * 10)
+		s += 1
+	}
+	let got = ring.ProcessAck(20 as U16, 0b101 as U32)
+	t.Equal(got.Len(), 3)
+	if got.Len() == 3 {
+		t.Equal(got[0].seq, 20 as U16)
+		t.Equal(got[1].seq, 19 as U16)
+		t.Equal(got[2].seq, 17 as U16)
+		t.Equal(got[0].sentMs, 200)
+		t.Assert(got[0].acked, "returned info marked acked")
+	}
+	let again = ring.ProcessAck(20 as U16, 0b101 as U32)
+	t.Equal(again.Len(), 0)
+
+	// Wrap-around range 65530..65535, 0..5.
+	var wrapRing = SentRing.New()
+	var seq: I64 = 65530
+	for seq < 65536 {
+		SeqTestRecordRing(var wrapRing, seq as U16, seq * 10)
+		seq += 1
+	}
+	var lo: I64 = 0
+	for lo <= 5 {
+		SeqTestRecordRing(var wrapRing, lo as U16, lo * 10)
+		lo += 1
+	}
+	let gotWrap = wrapRing.ProcessAck(2 as U16, 0b101 as U32)
+	t.Equal(gotWrap.Len(), 3)
+	if gotWrap.Len() == 3 {
+		t.Equal(gotWrap[0].seq, 2 as U16)
+		t.Equal(gotWrap[1].seq, 1 as U16)
+		t.Equal(gotWrap[2].seq, 65535 as U16)
+	}
+
+	// Slot overwritten by seq + 1024 must not confirm the old seq.
+	var over = SentRing.New()
+	SeqTestRecordRing(var over, 10 as U16, 100)
+	SeqTestRecordRing(var over, 1034 as U16, 200)
+	let stale = over.ProcessAck(10 as U16, 0 as U32)
+	t.Equal(stale.Len(), 0)
+	let fresh = over.ProcessAck(1034 as U16, 0 as U32)
+	t.Equal(fresh.Len(), 1)
+	if fresh.Len() == 1 {
+		t.Equal(fresh[0].seq, 1034 as U16)
+		t.Equal(fresh[0].sentMs, 200)
+	}
+	let dup = over.ProcessAck(1034 as U16, 0 as U32)
+	t.Equal(dup.Len(), 0)
+}

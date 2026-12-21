@@ -1,0 +1,35 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestRttEstimator(t: ^testing.Test) {
+	var r = RttEstimator.New(200, 50, 2000)
+	t.Equal(r.SrttMs(), 0)
+	t.Equal(r.RtoMs(), 200)
+	r.AddSample(100)
+	t.Equal(r.SrttMs(), 100)
+	t.Equal(r.RtoMs(), 300)
+	var i: I64 = 0
+	for i < 20 {
+		r.AddSample(100)
+		i += 1
+	}
+	t.Equal(r.SrttMs(), 100)
+	let rto = r.RtoMs()
+	t.Assert(rto >= 110 && rto <= 120, "converged rto should be in [110,120], got " + I64ToString(rto))
+	r.AddSample(5000)
+	t.Equal(r.RtoMs(), 2000)
+	// Negative samples are ignored.
+	var r2 = RttEstimator.New(200, 50, 2000)
+	r2.AddSample(-5)
+	t.Equal(r2.SrttMs(), 0)
+	t.Equal(r2.RtoMs(), 200)
+	r2.AddSample(100)
+	t.Equal(r2.SrttMs(), 100)
+	t.Equal(r2.RtoMs(), 300)
+	// Min clamp.
+	var r3 = RttEstimator.New(200, 50, 2000)
+	r3.AddSample(10)
+	t.Equal(r3.RtoMs(), 50)
+}

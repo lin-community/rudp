@@ -1,0 +1,227 @@
+//! Sequence-number arithmetic, receive windows, sent-packet ring, and RTT/RTO estimation.
+
+/// Returns `true` when 16-bit sequence `a` is newer than `b` under serial-number wrap comparison.
+pub fun SeqGreater(a: U16, b: U16) -> Bool {
+	let ai = a as I64
+	let bi = b as I64
+	ai > bi && ai - bi <= 32768 || ai < bi && bi - ai > 32768
+}
+
+/// Verdict of observing one packet sequence number in a `ReceiveWindow`.
+pub enum RecvVerdict {
+	/// The packet is new and accepted.
+	Accept
+	/// The packet was already observed.
+	Duplicate
+	/// The packet is too old and outside the 32-bit history window.
+	TooOld
+}
+
+/// Receive-side 32-bit acknowledgement-history window anchored at `remoteSeq`.
+pub struct ReceiveWindow {
+	remoteSeq: U16
+	bits: U32
+	hasAny: Bool
+}
+
+def ReceiveWindow {
+	/// Creates an empty receive window with `hasAny = false`.
+	pub fun New() -> ReceiveWindow {
+		ReceiveWindow{ remoteSeq: 0 as U16; bits: 0 as U32; hasAny: false }
+	}
+
+	/// Observes a packet `seq`, updating the window and returning whether it is new, duplicate, or stale.
+	pub fun Observe(var self, seq: U16) -> RecvVerdict {
+		if !self.hasAny {
+			self.remoteSeq = seq
+			self.bits = 0 as U32
+			self.hasAny = true
+			return .Accept
+		}
+		if SeqGreater(seq, self.remoteSeq) {
+			let shift = (seq as I64 - self.remoteSeq as I64 + 65536) % 65536
+			if shift <= 32 {
+				let widened = self.bits as U64 << shift as U64
+				let marker = 1 as U64 << (shift - 1) as U64
+				self.bits = ((widened | marker) & 0xFFFFFFFF as U64) as U32
+			} else {
+				self.bits = 0 as U32
+			}
+			self.remoteSeq = seq
+			return .Accept
+		}
+		if seq == self.remoteSeq { return .Duplicate }
+		let d = (self.remoteSeq as I64 - seq as I64 + 65536) % 65536
+		if d <= 32 {
+			let mask = 1 as U32 << (d - 1) as U32
+			if self.bits & mask != 0 as U32 { return .Duplicate }
+			self.bits = self.bits | mask
+			return .Accept
+		}
+		.TooOld
+	}
+
+	/// Returns the newest observed sequence number (`0` if nothing observed).
+	pub fun Ack(self) -> U16 {
+		self.remoteSeq
+	}
+
+	/// Returns the 32-bit history bitmap (bit `i` = received `remoteSeq - 1 - i`).
+	pub fun AckBits(self) -> U32 {
+		self.bits
+	}
+
+	/// Returns whether any packet has been observed.
+	pub fun HasAny(self) -> Bool {
+		self.hasAny
+	}
+}
+
+/// Reference from a sent packet to one reliable message record it carried.
+pub struct ReliableRef {
+	pub channel: I64
+	pub msgId: U16
+}
+
+/// Metadata remembered for each sent packet in `SentRing`.
+pub struct SentPacketInfo {
+	pub seq: U16
+	pub sentMs: I64
+	pub acked: Bool
+	pub reliableRefs: List[ReliableRef]
+}
+
+/// Fixed 1024-slot ring tracking recently sent packets for ACK processing.
+pub struct SentRing {
+	valid: Array[U8, 1024]
+	seqs: Array[U16, 1024]
+	sentTimes: Array[I64, 1024]
+	ackedFlags: Array[U8, 1024]
+	refs: List[List[ReliableRef]]
+}
+
+def SentRing {
+	/// Creates an empty sent-packet ring.
+	pub fun New() -> SentRing {
+		let refs: List[List[ReliableRef]] = []
+		var i: I64 = 0
+		for i < 1024 {
+			refs.Push(List[ReliableRef].New())
+			i += 1
+		}
+		SentRing{
+			valid: Array[U8, 1024].Zero()
+			seqs: Array[U16, 1024].Zero()
+			sentTimes: Array[I64, 1024].Zero()
+			ackedFlags: Array[U8, 1024].Zero()
+			refs: refs
+		}
+	}
+
+	/// Records metadata for a sent packet, overwriting any older occupant of the slot.
+	pub fun Record(var self, info: SentPacketInfo) {
+		let slot = info.seq as I64 % 1024
+		self.valid[slot] = 1 as U8
+		self.seqs[slot] = info.seq
+		self.sentTimes[slot] = info.sentMs
+		self.ackedFlags[slot] = 0 as U8
+		let copied: List[ReliableRef] = []
+		var i: I64 = 0
+		for i < info.reliableRefs.Len() {
+			copied.Push(info.reliableRefs[i])
+			i += 1
+		}
+		self.refs[slot] = copied
+	}
+
+	fun ConfirmCandidate(var self, s: U16, out: List[SentPacketInfo]) {
+		let slot = s as I64 % 1024
+		if self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8 {
+			self.ackedFlags[slot] = 1 as U8
+			let copied: List[ReliableRef] = []
+			var i: I64 = 0
+			for i < self.refs[slot].Len() {
+				copied.Push(self.refs[slot][i])
+				i += 1
+			}
+			out.Push(SentPacketInfo{
+				seq: s
+				sentMs: self.sentTimes[slot]
+				acked: true
+				reliableRefs: copied
+			})
+		}
+	}
+
+	/// Processes an `ack`/`ackBits` pair, returning each newly acknowledged packet once.
+	pub fun ProcessAck(var self, ack: U16, ackBits: U32) -> List[SentPacketInfo] {
+		let out: List[SentPacketInfo] = []
+		self.ConfirmCandidate(ack, out)
+		var i: I64 = 0
+		for i < 32 {
+			let bit = 1 as U32 << i as U32
+			if ackBits & bit != 0 as U32 {
+				let s = ((ack as I64 - 1 - i + 131072) % 65536) as U16
+				self.ConfirmCandidate(s, out)
+			}
+			i += 1
+		}
+		out
+	}
+}
+
+/// Jacobson/Karels-style RTT estimator with clamped RTO.
+pub struct RttEstimator {
+	initialRtoMs: I64
+	minRtoMs: I64
+	maxRtoMs: I64
+	srtt: F64
+	rttvar: F64
+	hasSample: Bool
+}
+
+def RttEstimator {
+	/// Creates an estimator with no samples; `RtoMs()` returns `initialRtoMs` until the first sample.
+	pub fun New(initialRtoMs: I64, minRtoMs: I64, maxRtoMs: I64) -> RttEstimator {
+		RttEstimator{
+			initialRtoMs: initialRtoMs
+			minRtoMs: minRtoMs
+			maxRtoMs: maxRtoMs
+			srtt: 0.0
+			rttvar: 0.0
+			hasSample: false
+		}
+	}
+
+	/// Adds one round-trip sample in milliseconds; negative samples are ignored.
+	pub fun AddSample(var self, rttMs: I64) {
+		if rttMs < 0 { return }
+		let r = rttMs as F64
+		if !self.hasSample {
+			self.srtt = r
+			self.rttvar = r / 2.0
+			self.hasSample = true
+			return
+		}
+		let diff = if self.srtt >= r { self.srtt - r } else { r - self.srtt }
+		self.rttvar = 0.75 * self.rttvar + 0.25 * diff
+		self.srtt = 0.875 * self.srtt + 0.125 * r
+	}
+
+	/// Returns the smoothed RTT in milliseconds (`0` before any sample).
+	pub fun SrttMs(self) -> I64 {
+		if !self.hasSample { return 0 }
+		self.srtt as I64
+	}
+
+	/// Returns the current retransmission timeout in milliseconds within `[minRtoMs, maxRtoMs]`.
+	pub fun RtoMs(self) -> I64 {
+		if !self.hasSample { return self.initialRtoMs }
+		let scaled = 4.0 * self.rttvar
+		let term = if scaled > 10.0 { scaled } else { 10.0 }
+		let raw = (self.srtt + term) as I64
+		if raw < self.minRtoMs { return self.minRtoMs }
+		if raw > self.maxRtoMs { return self.maxRtoMs }
+		raw
+	}
+}
