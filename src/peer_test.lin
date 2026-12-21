@@ -305,3 +305,74 @@ fun TestPeerRttFromAcks(t: ^testing.Test) {
 	t.Equal(a.Stats().pendingReliable, 0)
 	t.Assert(st.packetsAcked >= 1, "at least one packet acknowledged")
 }
+
+@Test
+fun TestPeerLargeReliableReassemblyOutOfOrder(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var sender = Peer.New(opts, 9 as U32, "127.0.0.1", 9000, 0)
+	var receiver = Peer.New(opts, 9 as U32, "127.0.0.1", 9001, 0)
+	let maxLen = opts.MaxMessageBytes()
+	var m: I64 = 0
+	for m < 3 {
+		let d: List[U8] = List[U8].WithCapacity(maxLen)
+		var i: I64 = 0
+		for i < maxLen {
+			d.Push(((m * 17 + i * 5 + 1) % 256) as U8)
+			i += 1
+		}
+		match sender.QueueSend(0, d) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		m += 1
+	}
+	let pkts = sender.BuildOutgoing(0)
+	t.Equal(pkts.Len(), 3)
+	let decoded: List[WirePacket] = List[WirePacket].WithCapacity(pkts.Len())
+	var p: I64 = 0
+	for p < pkts.Len() {
+		t.Equal(pkts[p].Len(), opts.maxDatagramBytes)
+		match DecodePacket(pkts[p], opts.channels) {
+			.Ok(pkt) => decoded.Push(pkt)
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		p += 1
+	}
+	// Deliver msgId 2, 0, 1: ordered delivery must hold 2 until 0 and 1 arrive.
+	let got2 = receiver.OnPacket(decoded[2], 10)
+	t.Equal(got2.Len(), 0)
+	let got0 = receiver.OnPacket(decoded[0], 20)
+	t.Equal(got0.Len(), 1)
+	if got0.Len() == 1 {
+		t.Equal(got0[0].0, 0)
+		PeerTestAssertLargePayload(t, got0[0].1, 0, maxLen)
+	}
+	let got1 = receiver.OnPacket(decoded[1], 30)
+	t.Equal(got1.Len(), 2)
+	if got1.Len() == 2 {
+		t.Equal(got1[0].0, 0)
+		PeerTestAssertLargePayload(t, got1[0].1, 1, maxLen)
+		t.Equal(got1[1].0, 0)
+		PeerTestAssertLargePayload(t, got1[1].1, 2, maxLen)
+	}
+}
+
+fun PeerTestAssertLargePayload(t: ^testing.Test, data: List[U8], msgIndex: I64, maxLen: I64) {
+	t.Equal(data.Len(), maxLen)
+	if data.Len() != maxLen { return }
+	var i: I64 = 0
+	for i < maxLen {
+		let want = ((msgIndex * 17 + i * 5 + 1) % 256) as U8
+		if data[i] != want {
+			t.Fail("reassembled payload mismatch at msg " + I64ToString(msgIndex) + " byte " + I64ToString(i))
+			return
+		}
+		i += 1
+	}
+}

@@ -98,15 +98,17 @@ pub struct SentRing {
 	sentTimes: Array[I64, 1024]
 	ackedFlags: Array[U8, 1024]
 	refs: List[List[ReliableRef]]
+	emptyRefs: List[ReliableRef]
 }
 
 def SentRing {
 	/// Creates an empty sent-packet ring.
 	pub fun New() -> SentRing {
-		let refs: List[List[ReliableRef]] = []
+		let empty: List[ReliableRef] = []
+		let refs: List[List[ReliableRef]] = List[List[ReliableRef]].WithCapacity(1024)
 		var i: I64 = 0
 		for i < 1024 {
-			refs.Push(List[ReliableRef].New())
+			refs.Push(empty)
 			i += 1
 		}
 		SentRing{
@@ -115,6 +117,7 @@ def SentRing {
 			sentTimes: Array[I64, 1024].Zero()
 			ackedFlags: Array[U8, 1024].Zero()
 			refs: refs
+			emptyRefs: empty
 		}
 	}
 
@@ -125,39 +128,71 @@ def SentRing {
 		self.seqs[slot] = info.seq
 		self.sentTimes[slot] = info.sentMs
 		self.ackedFlags[slot] = 0 as U8
-		let copied: List[ReliableRef] = []
-		var i: I64 = 0
-		for i < info.reliableRefs.Len() {
-			copied.Push(info.reliableRefs[i])
-			i += 1
+		let refCount = info.reliableRefs.Len()
+		if refCount > 0 {
+			let copied: List[ReliableRef] = List[ReliableRef].WithCapacity(refCount)
+			copied.AppendAll(info.reliableRefs)
+			self.refs[slot] = copied
+		} else {
+			self.refs[slot] = []
 		}
-		self.refs[slot] = copied
+	}
+
+	/// Like `Record`, but takes ownership of `refs` without copying it.
+	fun RecordOwned(var self, seq: U16, sentMs: I64, refs: List[ReliableRef]) {
+		let slot = seq as I64 % 1024
+		self.valid[slot] = 1 as U8
+		self.seqs[slot] = seq
+		self.sentTimes[slot] = sentMs
+		self.ackedFlags[slot] = 0 as U8
+		self.refs[slot] = refs
+	}
+
+	fun CanConfirm(self, s: U16) -> Bool {
+		let slot = s as I64 % 1024
+		self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8
 	}
 
 	fun ConfirmCandidate(var self, s: U16, out: List[SentPacketInfo]) {
 		let slot = s as I64 % 1024
-		if self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8 {
+		if self.CanConfirm(s) {
 			self.ackedFlags[slot] = 1 as U8
-			let copied: List[ReliableRef] = []
-			var i: I64 = 0
-			for i < self.refs[slot].Len() {
-				copied.Push(self.refs[slot][i])
-				i += 1
-			}
+			// Transfer ownership of the stored refs list to the caller and leave an empty slot.
+			let refs = self.refs[slot]
+			self.refs[slot] = self.emptyRefs
 			out.Push(SentPacketInfo{
 				seq: s
 				sentMs: self.sentTimes[slot]
 				acked: true
-				reliableRefs: copied
+				reliableRefs: refs
 			})
 		}
 	}
 
 	/// Processes an `ack`/`ackBits` pair, returning each newly acknowledged packet once.
 	pub fun ProcessAck(var self, ack: U16, ackBits: U32) -> List[SentPacketInfo] {
-		let out: List[SentPacketInfo] = []
-		self.ConfirmCandidate(ack, out)
+		var confirmable: I64 = 0
+		if self.CanConfirm(ack) {
+			confirmable += 1
+		}
 		var i: I64 = 0
+		for i < 32 {
+			let bit = 1 as U32 << i as U32
+			if ackBits & bit != 0 as U32 {
+				let s = ((ack as I64 - 1 - i + 131072) % 65536) as U16
+				if self.CanConfirm(s) {
+					confirmable += 1
+				}
+			}
+			i += 1
+		}
+		if confirmable == 0 {
+			let empty: List[SentPacketInfo] = []
+			return empty
+		}
+		let out: List[SentPacketInfo] = List[SentPacketInfo].WithCapacity(confirmable)
+		self.ConfirmCandidate(ack, out)
+		i = 0
 		for i < 32 {
 			let bit = 1 as U32 << i as U32
 			if ackBits & bit != 0 as U32 {

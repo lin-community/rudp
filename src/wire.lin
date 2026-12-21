@@ -3,8 +3,6 @@
 //! Low-level API: types and functions in this file are public for testing and
 //! tooling, but their stability is not guaranteed across minor versions.
 
-import bytes
-
 const WIRE_PROTOCOL_ID_LEN: I64 = 4
 const WIRE_CONNECT_REQUEST_LEN: I64 = 128
 const WIRE_CHALLENGE_LEN: I64 = 37
@@ -131,6 +129,29 @@ fun WirePushU64(dst: List[U8], v: U64) {
 	WirePushU32(dst, (v & 0xFFFFFFFF as U64) as U32)
 }
 
+/// Copies `buf[start..endExclusive]` into a newly allocated byte list with exact capacity.
+fun WireCopyRange(buf: List[U8], start: I64, endExclusive: I64) -> List[U8] {
+	let n = endExclusive - start
+	if n <= 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(buf[start..endExclusive])
+	out
+}
+
+/// Returns an independent byte copy of `src`, preallocated to `src.Len()`.
+fun WireCopyBytes(src: List[U8]) -> List[U8] {
+	WireCopyRange(src, 0, src.Len())
+}
+
+/// Copies the raw bytes of `s` into a preallocated `List[U8]`.
+fun WireBytesFromString(s: String) -> List[U8] {
+	let n = s.Len()
+	if n <= 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
+	out
+}
+
 fun WireAllZero(buf: List[U8], start: I64, endExclusive: I64) -> Bool {
 	var i = start
 	for i < endExclusive {
@@ -170,7 +191,7 @@ fun WireDecodeHeader(buf: List[U8], ackFlag: Bool) -> ConnHeader {
 pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! RudpError {
 	match p {
 		.ConnectRequest{ protocolId: pid; version; clientNonce: nonce; layoutHash: hash } => {
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CONNECT_REQUEST_LEN)
 			WirePushU32(out, pid)
 			out.Push(WIRE_TYPE_CONNECT_REQUEST)
 			out.Push(version)
@@ -183,29 +204,29 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			if cookie.Len() != WIRE_COOKIE_LEN {
 				return .Err(WireMalformed("challenge cookie must be 16 bytes"))
 			}
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CHALLENGE_LEN)
 			WirePushU32(out, pid)
 			out.Push(WIRE_TYPE_CHALLENGE)
 			WirePushU64(out, nonce)
 			WirePushU64(out, issuedAt)
-			bytes.AppendList(out, cookie)
+			out.AppendSlice(cookie[0..WIRE_COOKIE_LEN])
 			.Ok(out)
 		}
 		.ChallengeResponse{ protocolId: pid; clientNonce: nonce; issuedAtMs: issuedAt; cookie } => {
 			if cookie.Len() != WIRE_COOKIE_LEN {
 				return .Err(WireMalformed("challenge response cookie must be 16 bytes"))
 			}
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CHALLENGE_RESPONSE_LEN)
 			WirePushU32(out, pid)
 			out.Push(WIRE_TYPE_CHALLENGE_RESPONSE)
 			WirePushU64(out, nonce)
 			WirePushU64(out, issuedAt)
-			bytes.AppendList(out, cookie)
+			out.AppendSlice(cookie[0..WIRE_COOKIE_LEN])
 			WirePadZero(out, WIRE_CHALLENGE_RESPONSE_LEN)
 			.Ok(out)
 		}
 		.ConnectAccept{ protocolId: pid; clientNonce: nonce; connId; maxDatagramBytes: maxBytes } => {
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CONNECT_ACCEPT_LEN)
 			WirePushU32(out, pid)
 			out.Push(WIRE_TYPE_CONNECT_ACCEPT)
 			WirePushU64(out, nonce)
@@ -215,7 +236,7 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			.Ok(out)
 		}
 		.ConnectDeny{ protocolId: pid; clientNonce: nonce; reason } => {
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CONNECT_DENY_LEN)
 			WirePushU32(out, pid)
 			out.Push(WIRE_TYPE_CONNECT_DENY)
 			WirePushU64(out, nonce)
@@ -227,11 +248,10 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			if count < 1 || count > WIRE_MAX_RECORDS {
 				return .Err(WireMalformed("payload record count out of range"))
 			}
-			let out: List[U8] = []
-			WireAppendHeader(out, pid, WIRE_TYPE_PAYLOAD, h)
-			var i: I64 = 0
-			for i < count {
-				let rec = records[i]
+			var totalSize: I64 = WIRE_CONNECTED_HEADER_LEN
+			var v: I64 = 0
+			for v < count {
+				let rec = records[v]
 				if rec.channel < 0 || rec.channel >= channels.Len() {
 					return .Err(WireMalformed("record channel out of range"))
 				}
@@ -239,23 +259,35 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 					return .Err(WireMalformed("record data exceeds 65535 bytes"))
 				}
 				let kind = channels[rec.channel]
+				totalSize += 1 + (if kind.IsReliable() { 2 } else { 0 }) + 2 + rec.data.Len()
+				v += 1
+			}
+			let out: List[U8] = List[U8].WithCapacity(totalSize)
+			WireAppendHeader(out, pid, WIRE_TYPE_PAYLOAD, h)
+			var i: I64 = 0
+			for i < count {
+				let rec = records[i]
+				let kind = channels[rec.channel]
 				out.Push(rec.channel as U8)
 				if kind.IsReliable() {
 					WirePushU16(out, rec.msgId)
 				}
-				WirePushU16(out, rec.data.Len() as U16)
-				bytes.AppendList(out, rec.data)
+				let dataLen = rec.data.Len()
+				WirePushU16(out, dataLen as U16)
+				if dataLen > 0 {
+					out.AppendSlice(rec.data[0..dataLen])
+				}
 				i += 1
 			}
 			.Ok(out)
 		}
 		.KeepAlive{ protocolId: pid; header: h } => {
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_CONNECTED_HEADER_LEN)
 			WireAppendHeader(out, pid, WIRE_TYPE_KEEPALIVE, h)
 			.Ok(out)
 		}
 		.Disconnect{ protocolId: pid; header: h; reason } => {
-			let out: List[U8] = []
+			let out: List[U8] = List[U8].WithCapacity(WIRE_DISCONNECT_LEN)
 			WireAppendHeader(out, pid, WIRE_TYPE_DISCONNECT, h)
 			out.Push(reason)
 			.Ok(out)
@@ -297,7 +329,7 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		}
 		let nonce = WireReadU64(buf, 5)
 		let issuedAt = WireReadU64(buf, 13)
-		let cookie = bytes.SliceBytes(buf, 21, 37)
+		let cookie = WireCopyRange(buf, 21, 37)
 		return .Ok(WirePacket.Challenge{
 			protocolId: pid
 			clientNonce: nonce
@@ -315,7 +347,7 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		}
 		let nonce = WireReadU64(buf, 5)
 		let issuedAt = WireReadU64(buf, 13)
-		let cookie = bytes.SliceBytes(buf, 21, 37)
+		let cookie = WireCopyRange(buf, 21, 37)
 		return .Ok(WirePacket.ChallengeResponse{
 			protocolId: pid
 			clientNonce: nonce
@@ -356,7 +388,11 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 			return .Err(WireMalformed("payload shorter than connected header"))
 		}
 		let h = WireDecodeHeader(buf, ackFlag)
-		let records: List[MessageRecord] = []
+		var maxRecords = (n - WIRE_CONNECTED_HEADER_LEN) / 3
+		if maxRecords > WIRE_MAX_RECORDS {
+			maxRecords = WIRE_MAX_RECORDS
+		}
+		let records: List[MessageRecord] = List[MessageRecord].WithCapacity(maxRecords)
 		var pos: I64 = WIRE_CONNECTED_HEADER_LEN
 		for pos < n {
 			if records.Len() >= WIRE_MAX_RECORDS {
@@ -381,7 +417,7 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 			if dlen > n - pos {
 				return .Err(WireMalformed("payload record data truncated"))
 			}
-			let data = bytes.SliceBytes(buf, pos, pos + dlen)
+			let data = WireCopyRange(buf, pos, pos + dlen)
 			pos += dlen
 			records.Push(MessageRecord{ channel: channel; msgId: msgId; data: data })
 		}

@@ -183,3 +183,51 @@ fun TestTokenBucket(t: ^testing.Test) {
 	t.Assert(!b.TryTake(40), "backwards time t=40 does not refill")
 	t.Assert(b.TryTake(200), "t=200 refills again")
 }
+
+@Test
+fun TestReliableSenderBacklogCompactsWithoutReordering(t: ^testing.Test) {
+	var s = ReliableSender.New(1024)
+	var i: I64 = 0
+	for i < 456 {
+		match s.Enqueue(RelTestMsgByte(i)) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("enqueue failed: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(s.PendingCount(), 456)
+	// Acking 100 messages advances the backlog head to 100/200 and triggers threshold compaction.
+	var a: I64 = 0
+	for a < 100 {
+		s.MarkAcked(a as U16)
+		a += 1
+	}
+	t.Equal(s.PendingCount(), 356)
+	t.Equal(s.backlogHead, 0)
+	t.Equal(s.backlog.Len(), 100)
+	let due = s.Due(0, 200, 2000)
+	t.Equal(due.Len(), 256)
+	if due.Len() == 256 {
+		t.Equal(due[0].msgId, 100 as U16)
+		t.Equal(due[0].data[0], 100 as U8)
+		t.Equal(due[255].msgId, 355 as U16)
+		t.Equal(due[255].data[0], (355 & 0xFF) as U8)
+	}
+	// Drain the rest of the window so backlog refills and clears.
+	a = 100
+	for a < 200 {
+		s.MarkAcked(a as U16)
+		a += 1
+	}
+	t.Equal(s.PendingCount(), 256)
+	t.Equal(s.backlogHead, 0)
+	t.Equal(s.backlog.Len(), 0)
+	let due2 = s.Due(0, 200, 2000)
+	t.Equal(due2.Len(), 256)
+	if due2.Len() == 256 {
+		t.Equal(due2[0].msgId, 200 as U16)
+		t.Equal(due2[0].data[0], 200 as U8)
+		t.Equal(due2[255].msgId, 455 as U16)
+		t.Equal(due2[255].data[0], (455 & 0xFF) as U8)
+	}
+}

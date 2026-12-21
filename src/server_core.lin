@@ -1,6 +1,5 @@
 //! Sans-IO server core: stateless cookie handshake, peer registry, and outgoing/event queues.
 
-import bytes
 import std.rand
 
 /// Server-wide counters and connection count.
@@ -65,7 +64,7 @@ def ServerCore {
 		let events: List[RudpEvent] = []
 		.Ok(ServerCore{
 			opts: opts
-			secret: bytes.CloneBytes(secret)
+			secret: WireCopyBytes(secret)
 			rng: rand.Rng.Seed(seed)
 			peers: peers
 			addrToConn: addrToConn
@@ -359,7 +358,7 @@ def ServerCore {
 				let addrKey = ServerCore.AddrKey(host, port)
 				var i: I64 = 0
 				for i < 3 {
-					self.PushPacket(host, port, bytes.CloneBytes(wire))
+					self.PushPacket(host, port, WireCopyBytes(wire))
 					i += 1
 				}
 				_ = self.peers.Delete(connId)
@@ -390,7 +389,7 @@ def ServerCore {
 					let addrKey = ServerCore.AddrKey(host, port)
 					var k: I64 = 0
 					for k < 3 {
-						self.PushPacket(host, port, bytes.CloneBytes(wire))
+						self.PushPacket(host, port, WireCopyBytes(wire))
 						k += 1
 					}
 					_ = self.peers.Delete(id)

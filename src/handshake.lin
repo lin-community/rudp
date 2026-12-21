@@ -5,15 +5,16 @@ import hmac
 
 /// Computes the 16-byte server cookie binding `secret`, client address, nonce, and issue time.
 pub fun ComputeCookie(secret: List[U8], host: String, port: I64, clientNonce: U64, issuedAtMs: U64) -> List[U8] {
-	let msg: List[U8] = []
+	let portText = I64ToString(port)
+	let msg: List[U8] = List[U8].WithCapacity(host.Len() + 1 + portText.Len() + 1 + 16)
 	bytes.AppendString(msg, host)
 	bytes.AppendString(msg, ":")
-	bytes.AppendString(msg, I64ToString(port))
+	bytes.AppendString(msg, portText)
 	bytes.AppendString(msg, "|")
 	bytes.AppendU64Be(msg, clientNonce)
 	bytes.AppendU64Be(msg, issuedAtMs)
 	let digest = hmac.HmacSha256Bytes(secret, msg)
-	bytes.SliceBytes(digest, 0, 16)
+	WireCopyRange(digest, 0, 16)
 }
 
 /// Constant-time-ish comparison of two cookie byte lists (length mismatch returns false).

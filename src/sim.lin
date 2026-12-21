@@ -1,6 +1,5 @@
 //! Deterministic in-memory UDP link simulator (loss, duplication, latency, jitter).
 
-import bytes
 import std.rand
 
 /// A single UDP datagram addressed by IPv4 host/port with raw payload bytes.
@@ -56,7 +55,7 @@ def LinkSim {
 		self.pending.Push(SimEntry{ deliverAt: nowMs + latency1; order: self.nextOrder; datagram: d })
 		self.nextOrder += 1
 		if dupRoll < self.opts.duplicatePercent {
-			let copy = Datagram{ host: d.host; port: d.port; data: bytes.CloneBytes(d.data) }
+			let copy = Datagram{ host: d.host; port: d.port; data: WireCopyBytes(d.data) }
 			self.pending.Push(SimEntry{ deliverAt: nowMs + latency2; order: self.nextOrder; datagram: copy })
 			self.nextOrder += 1
 		}

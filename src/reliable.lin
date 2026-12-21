@@ -1,9 +1,8 @@
 //! Reliable sender window with backlog, ordered/unordered receivers, and sequenced filter.
 
-import bytes
-
 const RELIABLE_RING: I64 = 256
 const UNORDERED_RING: I64 = 1024
+const RELIABLE_BACKLOG_COMPACT_MIN: I64 = 64
 
 /// Per-channel reliable sender with a 256-message window and bounded backlog.
 pub struct ReliableSender {
@@ -13,6 +12,7 @@ pub struct ReliableSender {
 	used: Array[U8, 256]
 	slotIds: Array[U16, 256]
 	slotData: List[List[U8]]
+	emptyData: List[U8]
 	slotSent: Array[U8, 256]
 	slotLastSentMs: Array[I64, 256]
 	slotResend: Array[I64, 256]
@@ -23,10 +23,11 @@ pub struct ReliableSender {
 def ReliableSender {
 	/// Creates a sender whose backlog holds at most `maxPending` messages outside the window.
 	pub fun New(maxPending: I64) -> ReliableSender {
-		let data: List[List[U8]] = []
+		let empty: List[U8] = []
+		let data: List[List[U8]] = List[List[U8]].WithCapacity(RELIABLE_RING)
 		var i: I64 = 0
 		for i < RELIABLE_RING {
-			data.Push(List[U8].New())
+			data.Push(empty)
 			i += 1
 		}
 		let backlog: List[List[U8]] = []
@@ -37,6 +38,7 @@ def ReliableSender {
 			used: Array[U8, 256].Zero()
 			slotIds: Array[U16, 256].Zero()
 			slotData: data
+			emptyData: empty
 			slotSent: Array[U8, 256].Zero()
 			slotLastSentMs: Array[I64, 256].Zero()
 			slotResend: Array[I64, 256].Zero()
@@ -74,6 +76,14 @@ def ReliableSender {
 		if self.backlogHead >= self.backlog.Len() && self.backlog.Len() > 0 {
 			self.backlog.Clear()
 			self.backlogHead = 0
+		} else if self.backlogHead >= RELIABLE_BACKLOG_COMPACT_MIN && self.backlogHead * 2 >= self.backlog.Len() {
+			let remaining = self.backlog.Len() - self.backlogHead
+			let compacted: List[List[U8]] = List[List[U8]].WithCapacity(remaining)
+			if remaining > 0 {
+				compacted.AppendSlice(self.backlog[self.backlogHead..self.backlog.Len()])
+			}
+			self.backlog = compacted
+			self.backlogHead = 0
 		}
 	}
 
@@ -82,7 +92,7 @@ def ReliableSender {
 		if self.InFlight() >= RELIABLE_WINDOW && self.BacklogCount() >= self.maxPending {
 			return .Err(RudpError.New(.Backpressure, "reliable channel backlog is full"))
 		}
-		let copy = bytes.CloneBytes(data)
+		let copy = WireCopyBytes(data)
 		if self.InFlight() < RELIABLE_WINDOW {
 			let msgId = self.nextId
 			self.nextId = (self.nextId as I64 + 1 & 0xFFFF) as U16
@@ -93,36 +103,45 @@ def ReliableSender {
 		.Ok(.())
 	}
 
+	fun SlotDue(self, slot: I64, nowMs: I64, rtoMs: I64, maxRtoMs: I64) -> Bool {
+		if self.slotSent[slot] == 0 { return true }
+		let resend = self.slotResend[slot]
+		var wait = rtoMs
+		var n: I64 = 0
+		for n < resend && wait < maxRtoMs {
+			wait = wait * 2
+			n += 1
+		}
+		if wait > maxRtoMs {
+			wait = maxRtoMs
+		}
+		nowMs - self.slotLastSentMs[slot] >= wait
+	}
+
 	/// Returns unsent or retransmit-due messages in ascending `msgId` order.
 	pub fun Due(self, nowMs: I64, rtoMs: I64, maxRtoMs: I64) -> List[MessageRecord] {
-		let out: List[MessageRecord] = []
 		let count = (self.nextId as I64 - self.baseId as I64 + 65536) % 65536
+		var dueCount: I64 = 0
 		var i: I64 = 0
 		for i < count {
 			let id = (self.baseId as I64 + i & 0xFFFF) as U16
 			let slot = id as I64 % RELIABLE_RING
-			if self.used[slot] != 0 && self.slotIds[slot] == id {
-				var isDue = false
-				if self.slotSent[slot] == 0 {
-					isDue = true
-				} else {
-					let resend = self.slotResend[slot]
-					var wait = rtoMs
-					var n: I64 = 0
-					for n < resend && wait < maxRtoMs {
-						wait = wait * 2
-						n += 1
-					}
-					if wait > maxRtoMs {
-						wait = maxRtoMs
-					}
-					if nowMs - self.slotLastSentMs[slot] >= wait {
-						isDue = true
-					}
-				}
-				if isDue {
-					out.Push(MessageRecord{ channel: 0; msgId: id; data: self.slotData[slot] })
-				}
+			if self.used[slot] != 0 && self.slotIds[slot] == id && self.SlotDue(slot, nowMs, rtoMs, maxRtoMs) {
+				dueCount += 1
+			}
+			i += 1
+		}
+		if dueCount == 0 {
+			let empty: List[MessageRecord] = []
+			return empty
+		}
+		let out: List[MessageRecord] = List[MessageRecord].WithCapacity(dueCount)
+		i = 0
+		for i < count {
+			let id = (self.baseId as I64 + i & 0xFFFF) as U16
+			let slot = id as I64 % RELIABLE_RING
+			if self.used[slot] != 0 && self.slotIds[slot] == id && self.SlotDue(slot, nowMs, rtoMs, maxRtoMs) {
+				out.Push(MessageRecord{ channel: 0; msgId: id; data: self.slotData[slot] })
 			}
 			i += 1
 		}
@@ -153,7 +172,7 @@ def ReliableSender {
 		let slot = msgId as I64 % RELIABLE_RING
 		if self.used[slot] != 0 && self.slotIds[slot] == msgId {
 			self.used[slot] = 0 as U8
-			self.slotData[slot] = List[U8].New()
+			self.slotData[slot] = self.emptyData
 		}
 		for self.baseId != self.nextId {
 			let baseSlot = self.baseId as I64 % RELIABLE_RING
@@ -175,15 +194,17 @@ pub struct OrderedReceiver {
 	used: Array[U8, 256]
 	ids: Array[U16, 256]
 	datas: List[List[U8]]
+	emptyData: List[U8]
 }
 
 def OrderedReceiver {
 	/// Creates an ordered receiver expecting `msgId = 0`.
 	pub fun New() -> OrderedReceiver {
-		let datas: List[List[U8]] = []
+		let empty: List[U8] = []
+		let datas: List[List[U8]] = List[List[U8]].WithCapacity(RELIABLE_RING)
 		var i: I64 = 0
 		for i < RELIABLE_RING {
-			datas.Push(List[U8].New())
+			datas.Push(empty)
 			i += 1
 		}
 		OrderedReceiver{
@@ -191,15 +212,16 @@ def OrderedReceiver {
 			used: Array[U8, 256].Zero()
 			ids: Array[U16, 256].Zero()
 			datas: datas
+			emptyData: empty
 		}
 	}
 
 	/// Accepts one message and returns all now-contiguous messages in order.
 	pub fun Receive(var self, msgId: U16, data: List[U8]) -> List[List[U8]] {
-		let out: List[List[U8]] = []
 		let expectedI = self.expectedId as I64
 		let msgI = msgId as I64
 		if msgId == self.expectedId {
+			let out: List[List[U8]] = List[List[U8]].WithCapacity(4)
 			out.Push(data)
 			self.expectedId = (expectedI + 1 & 0xFFFF) as U16
 			for {
@@ -207,7 +229,7 @@ def OrderedReceiver {
 				if self.used[slot] != 0 && self.ids[slot] == self.expectedId {
 					self.used[slot] = 0 as U8
 					out.Push(self.datas[slot])
-					self.datas[slot] = List[U8].New()
+					self.datas[slot] = self.emptyData
 					self.expectedId = (self.expectedId as I64 + 1 & 0xFFFF) as U16
 				} else {
 					break
@@ -215,6 +237,7 @@ def OrderedReceiver {
 			}
 			return out
 		}
+		let out: List[List[U8]] = []
 		if SeqGreater(msgId, self.expectedId) {
 			let diff = (msgI - expectedI + 65536) % 65536
 			if diff < RELIABLE_WINDOW {

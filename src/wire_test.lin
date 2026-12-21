@@ -473,3 +473,117 @@ fun TestWireFuzzNoPanic(t: ^testing.Test) {
 	}
 	t.Assert(true, "fuzz completed without panic")
 }
+
+@Test
+fun TestWireLargePayloadBoundaryAndCopies(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let ch = opts.channels
+	let maxLen = opts.MaxMessageBytes()
+	let payload: List[U8] = List[U8].WithCapacity(maxLen)
+	var i: I64 = 0
+	for i < maxLen {
+		payload.Push(((i * 31 + 7) % 256) as U8)
+		i += 1
+	}
+	let recs: List[MessageRecord] = List[MessageRecord].WithCapacity(1)
+	recs.Push(MessageRecord{ channel: 0; msgId: 7 as U16; data: payload })
+	let h = ConnHeader{
+		connId: 42 as U32
+		seq: 9 as U16
+		ack: 3 as U16
+		ackBits: 0xF as U32
+		hasAck: true
+	}
+	let pkt = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
+	let wire = match EncodePacket(pkt, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(wire.Len(), opts.maxDatagramBytes)
+	// Encoding copied the payload: mutating the source list must not alter the wire bytes.
+	payload.Set(0, payload[0] ^ 0xFF as U8)
+	let dataStart = 17 + 1 + 2 + 2
+	t.Equal(wire[dataStart], 7 as U8)
+	let decoded = match DecodePacket(wire, ch) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match decoded {
+		.Payload{ header: hh; records: rs } => {
+			t.Equal(hh.connId, 42 as U32)
+			t.Equal(hh.seq, 9 as U16)
+			t.Equal(rs.Len(), 1)
+			if rs.Len() == 1 {
+				t.Equal(rs[0].channel, 0)
+				t.Equal(rs[0].msgId, 7 as U16)
+				t.Equal(rs[0].data.Len(), maxLen)
+				var k: I64 = 0
+				for k < maxLen {
+					let want = ((k * 31 + 7) % 256) as U8
+					if rs[0].data[k] != want {
+						t.Fail("large payload byte mismatch at " + I64ToString(k))
+						return
+					}
+					k += 1
+				}
+				// Decoding copied the record bytes: mutating the wire must not alter decoded data.
+				wire.Set(dataStart, wire[dataStart] ^ 0xFF as U8)
+				t.Equal(rs[0].data[0], 7 as U8)
+			}
+		}
+		_ => t.Fail("expected payload packet")
+	}
+
+	// Maximum record count packed into one payload packet round-trips with exact fields.
+	let many: List[MessageRecord] = List[MessageRecord].WithCapacity(64)
+	var r: I64 = 0
+	for r < 64 {
+		let data: List[U8] = [(r * 3) as U8, (r * 3 + 1) as U8]
+		let channel = if r % 2 == 0 { 0 } else { 1 }
+		many.Push(MessageRecord{ channel: channel; msgId: r as U16; data: data })
+		r += 1
+	}
+	let h2 = ConnHeader{
+		connId: 7 as U32
+		seq: 0 as U16
+		ack: 0 as U16
+		ackBits: 0 as U32
+		hasAck: false
+	}
+	let wire2 = match EncodePacket(WirePacket.Payload{ protocolId: opts.protocolId; header: h2; records: many }, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(wire2.Len() <= opts.maxDatagramBytes, "64 records must fit default datagram budget")
+	match DecodePacket(wire2, ch) {
+		.Ok(.Payload{ records: rs }) => {
+			t.Equal(rs.Len(), 64)
+			var idx: I64 = 0
+			for idx < rs.Len() {
+				t.Equal(rs[idx].channel, idx % 2)
+				if idx % 2 == 0 {
+					t.Equal(rs[idx].msgId, idx as U16)
+				} else {
+					t.Equal(rs[idx].msgId, 0 as U16)
+				}
+				t.Equal(rs[idx].data.Len(), 2)
+				if rs[idx].data.Len() == 2 {
+					t.Equal(rs[idx].data[0], (idx * 3) as U8)
+					t.Equal(rs[idx].data[1], (idx * 3 + 1) as U8)
+				}
+				idx += 1
+			}
+		}
+		.Ok(_) => t.Fail("expected payload packet")
+		.Err(e) => t.Fail("decode 64-record packet failed: " + e.ToString())
+	}
+}

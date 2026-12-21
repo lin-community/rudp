@@ -86,7 +86,7 @@ def RudpServer {
 			match self.sock.RecvFrom(UDP_RECV_BUF_BYTES) {
 				.Ok(pkt) => {
 					let nowMs = self.epoch.Elapsed().AsMillis()
-					let data = bytes.FromStringBytes(pkt.data)
+					let data = WireBytesFromString(pkt.data)
 					if data.Len() > maxBytes {
 						self.core.NoteMalformed()
 					} else {

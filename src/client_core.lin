@@ -1,6 +1,5 @@
 //! Sans-IO client core: handshake retries/timeout, peer ownership, and event queues.
 
-import bytes
 import std.rand
 
 /// Lifecycle state of a `ClientCore` / `RudpClient`.
@@ -112,9 +111,7 @@ def ClientCore {
 						_ = p
 						if nonce != self.clientNonce { return }
 						self.issuedAtMs = issued
-						let copied: List[U8] = []
-						bytes.AppendList(copied, cookie)
-						self.cookie = copied
+						self.cookie = WireCopyBytes(cookie)
 						self.state = .SendingResponse
 						self.SendChallengeResponse()
 						self.lastHandshakeSendMs = nowMs
