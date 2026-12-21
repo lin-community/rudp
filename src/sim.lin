@@ -1,0 +1,105 @@
+//! Deterministic in-memory UDP link simulator (loss, duplication, latency, jitter).
+
+import bytes
+import std.rand
+
+/// A single UDP datagram addressed by IPv4 host/port with raw payload bytes.
+pub struct Datagram {
+	pub host: String
+	pub port: I64
+	pub data: List[U8]
+}
+
+/// Configuration for `LinkSim`.
+pub struct LinkSimOptions {
+	pub lossPercent: I64
+	pub duplicatePercent: I64
+	pub minLatencyMs: I64
+	pub jitterMs: I64
+	pub seed: U64
+}
+
+struct SimEntry {
+	deliverAt: I64
+	order: I64
+	datagram: Datagram
+}
+
+/// Deterministic simulated link driven explicitly by `Push` and `TakeDue`.
+pub struct LinkSim {
+	opts: LinkSimOptions
+	rng: rand.Rng
+	pending: List[SimEntry]
+	nextOrder: I64
+}
+
+def LinkSim {
+	/// Creates a simulator whose RNG is seeded solely from `opts.seed`.
+	pub fun New(opts: LinkSimOptions) -> LinkSim {
+		LinkSim{
+			opts: opts
+			rng: rand.Rng.Seed(opts.seed)
+			pending: []
+			nextOrder: 0
+		}
+	}
+
+	/// Enqueues `d` at `nowMs` applying loss, latency, and duplication in fixed RNG draw order.
+	pub fun Push(var self, d: Datagram, nowMs: I64) {
+		// Fixed draw order: loss roll, original latency, duplicate roll, duplicate latency.
+		let lossRoll = self.rng.Range(0, 100)
+		let jitter = if self.opts.jitterMs > 0 { self.opts.jitterMs } else { 0 }
+		let latency1 = self.opts.minLatencyMs + self.rng.Range(0, jitter + 1)
+		let dupRoll = self.rng.Range(0, 100)
+		let latency2 = self.opts.minLatencyMs + self.rng.Range(0, jitter + 1)
+		if lossRoll < self.opts.lossPercent { return }
+		self.pending.Push(SimEntry{ deliverAt: nowMs + latency1; order: self.nextOrder; datagram: d })
+		self.nextOrder += 1
+		if dupRoll < self.opts.duplicatePercent {
+			let copy = Datagram{ host: d.host; port: d.port; data: bytes.CloneBytes(d.data) }
+			self.pending.Push(SimEntry{ deliverAt: nowMs + latency2; order: self.nextOrder; datagram: copy })
+			self.nextOrder += 1
+		}
+	}
+
+	/// Removes and returns all datagrams due at `nowMs`, ordered by `(deliverAt, enqueue order)`.
+	pub fun TakeDue(var self, nowMs: I64) -> List[Datagram] {
+		let due: List[SimEntry] = []
+		let keep: List[SimEntry] = []
+		var i: I64 = 0
+		for i < self.pending.Len() {
+			let e = self.pending[i]
+			if e.deliverAt <= nowMs {
+				due.Push(e)
+			} else {
+				keep.Push(e)
+			}
+			i += 1
+		}
+		self.pending = keep
+		// Insertion sort by (deliverAt, order) ascending.
+		var k: I64 = 1
+		for k < due.Len() {
+			let cur = due[k]
+			var j = k - 1
+			for j >= 0 && (due[j].deliverAt > cur.deliverAt || due[j].deliverAt == cur.deliverAt && due[j].order > cur.order) {
+				due.Set(j + 1, due[j])
+				j -= 1
+			}
+			due.Set(j + 1, cur)
+			k += 1
+		}
+		let out: List[Datagram] = []
+		var m: I64 = 0
+		for m < due.Len() {
+			out.Push(due[m].datagram)
+			m += 1
+		}
+		out
+	}
+
+	/// Returns the number of datagrams currently scheduled (including duplicates).
+	pub fun InFlight(self) -> I64 {
+		self.pending.Len()
+	}
+}

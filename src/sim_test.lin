@@ -1,0 +1,184 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.rand
+import std.testing
+
+fun SimTestDatagram(i: I64) -> Datagram {
+	let data: List[U8] = [(i & 0xFF) as U8, (i >> 8 & 0xFF) as U8]
+	Datagram{ host: "127.0.0.1"; port: 9000; data: data }
+}
+
+@Test
+fun TestLinkSimDeterministic(t: ^testing.Test) {
+	let opts = LinkSimOptions{
+		lossPercent: 10
+		duplicatePercent: 10
+		minLatencyMs: 5
+		jitterMs: 20
+		seed: 12345 as U64
+	}
+	var a = LinkSim.New(opts)
+	var b = LinkSim.New(opts)
+	var step: I64 = 0
+	for step < 100 {
+		let d = SimTestDatagram(step)
+		let now = step * 3
+		a.Push(d, now)
+		b.Push(d, now)
+		let da = a.TakeDue(now + 30)
+		let db = b.TakeDue(now + 30)
+		t.Equal(da.Len(), db.Len())
+		var i: I64 = 0
+		for i < da.Len() {
+			t.Equal(da[i].host, db[i].host)
+			t.Equal(da[i].port, db[i].port)
+			t.Equal(da[i].data.Len(), db[i].data.Len())
+			if da[i].data.Len() > 0 {
+				t.Equal(da[i].data[0], db[i].data[0])
+			}
+			i += 1
+		}
+		t.Equal(a.InFlight(), b.InFlight())
+		step += 1
+	}
+}
+
+@Test
+fun TestLinkSimLossRate(t: ^testing.Test) {
+	let opts = LinkSimOptions{
+		lossPercent: 20
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 20261221 as U64
+	}
+	var sim = LinkSim.New(opts)
+	var i: I64 = 0
+	for i < 10000 {
+		sim.Push(SimTestDatagram(i), 0)
+		i += 1
+	}
+	let got = sim.TakeDue(0)
+	t.Assert(got.Len() >= 7600 && got.Len() <= 8400, "loss rate out of expected range, got " + I64ToString(got.Len()))
+	t.Equal(sim.InFlight(), 0)
+}
+
+@Test
+fun TestLinkSimDuplicate(t: ^testing.Test) {
+	let opts = LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 100
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 5 as U64
+	}
+	var sim = LinkSim.New(opts)
+	var i: I64 = 0
+	for i < 10 {
+		sim.Push(SimTestDatagram(i), 0)
+		i += 1
+	}
+	t.Equal(sim.InFlight(), 20)
+	let got = sim.TakeDue(0)
+	t.Equal(got.Len(), 20)
+	let noneOpts = LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 5 as U64
+	}
+	var plain = LinkSim.New(noneOpts)
+	i = 0
+	for i < 10 {
+		plain.Push(SimTestDatagram(i), 0)
+		i += 1
+	}
+	t.Equal(plain.TakeDue(0).Len(), 10)
+}
+
+@Test
+fun TestLinkSimReorder(t: ^testing.Test) {
+	let opts = LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 50
+		seed: 42 as U64
+	}
+	var sim = LinkSim.New(opts)
+	var i: I64 = 0
+	for i < 100 {
+		sim.Push(SimTestDatagram(i), 0)
+		i += 1
+	}
+	let got = sim.TakeDue(100)
+	t.Equal(got.Len(), 100)
+	var sawReorder = false
+	var prev: I64 = -1
+	var k: I64 = 0
+	for k < got.Len() {
+		let lo = got[k].data[0] as I64
+		let hi = got[k].data[1] as I64
+		let id = lo | hi << 8
+		if k > 0 && id < prev {
+			sawReorder = true
+		}
+		prev = id
+		k += 1
+	}
+	t.Assert(sawReorder, "jitter should produce at least one reordered delivery")
+}
+
+@Test
+fun TestQuantizeRangeError(t: ^testing.Test) {
+	let minV = -10.0
+	let maxV = 30.0
+	let bits = 16
+	let maxErr = (maxV - minV) / 65535.0 / 2.0 + 1e-9
+	var rng = rand.Rng.Seed(99 as U64)
+	var i: I64 = 0
+	for i < 10000 {
+		let v = minV + rng.NextF64() * (maxV - minV)
+		let q = QuantizeRange(v, minV, maxV, bits)
+		let back = DequantizeRange(q, minV, maxV, bits)
+		let err = math.Abs(back - v)
+		if err > maxErr {
+			t.Fail("quantization error exceeds tolerance: " + I64ToString((err * 1000000000.0) as I64))
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestQuantizeEdges(t: ^testing.Test) {
+	t.Equal(QuantizeRange(-100.0, 0.0, 10.0, 8), 0 as U32)
+	t.Equal(QuantizeRange(100.0, 0.0, 10.0, 8), 255 as U32)
+	t.Equal(QuantizeRange(5.0, 0.0, 10.0, 8), 128 as U32)
+	t.Equal(QuantizeRange(5.0, 10.0, 10.0, 8), 0 as U32)
+	t.Equal(QuantizeRange(5.0, 0.0, 10.0, 0), 0 as U32)
+	t.Equal(QuantizeRange(5.0, 0.0, 10.0, 33), 0 as U32)
+	t.Equal(DequantizeRange(0 as U32, 10.0, 10.0, 8), 0.0)
+	t.Equal(DequantizeRange(0 as U32, 0.0, 10.0, 0), 0.0)
+	t.Equal(QuantizeRange(0.0, 0.0, 1.0, 1), 0 as U32)
+	t.Equal(QuantizeRange(1.0, 0.0, 1.0, 1), 1 as U32)
+	let q32 = QuantizeRange(1.0, 0.0, 1.0, 32)
+	t.Equal(q32, 4294967295 as U32)
+	let back32 = DequantizeRange(q32, 0.0, 1.0, 32)
+	t.Assert(math.Abs(back32 - 1.0) < 1e-9, "32-bit dequant should be near 1.0")
+	let clamped = DequantizeRange(4294967295 as U32, 0.0, 10.0, 16)
+	t.Assert(math.Abs(clamped - 10.0) < 1e-9, "out-of-range q clamps to max")
+}
+
+@Test
+fun TestQuantizeAngleWrap(t: ^testing.Test) {
+	let halfPi = 1.5707963267948966
+	let q1 = QuantizeAngle(-halfPi, 16)
+	let q2 = QuantizeAngle(3.0 * halfPi, 16)
+	t.Equal(q1, q2)
+	t.Equal(QuantizeAngle(0.0, 16), 0 as U32)
+	t.Equal(QuantizeAngle(6.283185307179586, 16), 0 as U32)
+	let dq = DequantizeAngle(q1, 16)
+	t.Assert(dq > 0.0 && dq < 6.283185307179586, "dequantized angle in [0, 2pi)")
+}
