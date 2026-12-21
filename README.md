@@ -168,7 +168,7 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 | `minRtoMs` | 50 | `>= 1` |
 | `maxRtoMs` | 2000 | `>= minRtoMs` |
 | `maxPendingReliable` | 1024 | `>= 0` |
-| `maxMessagesPerPacket` | 64 | `[1, 255]` (wire decoder caps at 64) |
+| `maxMessagesPerPacket` | 64 | `[1, 64]` |
 | `maxPacketsPerUpdate` | 8 | `>= 1` |
 | `recvPacketsPerSec` | 256 | `>= 1` |
 | `recvBurstPackets` | 64 | `>= 1` |

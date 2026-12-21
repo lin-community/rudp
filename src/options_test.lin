@@ -110,7 +110,7 @@ fun TestValidateRejects(t: ^testing.Test) {
 	o.maxMessagesPerPacket = 0
 	OptionsTestExpectInvalid(t, o, "maxMessagesPerPacket")
 	o = base
-	o.maxMessagesPerPacket = 256
+	o.maxMessagesPerPacket = 65
 	OptionsTestExpectInvalid(t, o, "maxMessagesPerPacket")
 	o = base
 	o.maxPacketsPerUpdate = 0

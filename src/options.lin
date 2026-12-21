@@ -82,7 +82,7 @@ pub struct RudpOptions {
 	pub maxRtoMs: I64
 	/// Per-channel backlog limit outside the reliable window. Default `1024`.
 	pub maxPendingReliable: I64
-	/// Maximum records per `PAYLOAD` packet; allowed `[1, 255]`. Default `64`.
+	/// Maximum records per `PAYLOAD` packet; allowed `[1, 64]`. Default `64`.
 	pub maxMessagesPerPacket: I64
 	/// Maximum data packets emitted per peer per `Update`. Default `8`.
 	pub maxPacketsPerUpdate: I64
@@ -165,8 +165,8 @@ def RudpOptions {
 		if self.maxPendingReliable < 0 {
 			return .Err(RudpError.New(.InvalidConfig, "maxPendingReliable must be >= 0"))
 		}
-		if self.maxMessagesPerPacket < 1 || self.maxMessagesPerPacket > 255 {
-			return .Err(RudpError.New(.InvalidConfig, "maxMessagesPerPacket must be in [1, 255]"))
+		if self.maxMessagesPerPacket < 1 || self.maxMessagesPerPacket > 64 {
+			return .Err(RudpError.New(.InvalidConfig, "maxMessagesPerPacket must be in [1, 64]"))
 		}
 		if self.maxPacketsPerUpdate < 1 {
 			return .Err(RudpError.New(.InvalidConfig, "maxPacketsPerUpdate must be >= 1"))
