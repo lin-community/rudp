@@ -1,0 +1,39 @@
+//! Token-bucket rate limiting shared by handshake and per-connection inbound paths.
+
+/// Continuous-refill token bucket with millisecond timestamps.
+pub struct TokenBucket {
+	ratePerSec: I64
+	burst: I64
+	tokens: F64
+	lastMs: I64
+}
+
+def TokenBucket {
+	/// Creates a full bucket at `nowMs` with `ratePerSec` tokens per second and capacity `burst`.
+	pub fun New(ratePerSec: I64, burst: I64, nowMs: I64) -> TokenBucket {
+		TokenBucket{
+			ratePerSec: ratePerSec
+			burst: burst
+			tokens: burst as F64
+			lastMs: nowMs
+		}
+	}
+
+	/// Attempts to consume one token at `nowMs`; time moving backwards never refills.
+	pub fun TryTake(var self, nowMs: I64) -> Bool {
+		if nowMs > self.lastMs {
+			let elapsed = (nowMs - self.lastMs) as F64
+			self.tokens = self.tokens + elapsed * self.ratePerSec as F64 / 1000.0
+			let cap = self.burst as F64
+			if self.tokens > cap {
+				self.tokens = cap
+			}
+			self.lastMs = nowMs
+		}
+		if self.tokens >= 1.0 {
+			self.tokens = self.tokens - 1.0
+			return true
+		}
+		false
+	}
+}
