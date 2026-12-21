@@ -1,0 +1,384 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.rand
+import std.testing
+
+fun RobustTestEncode(opts: RudpOptions, pkt: WirePacket) -> List[U8] {
+	match EncodePacket(pkt, opts.channels) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+}
+
+fun RobustTestDecode(opts: RudpOptions, wire: List[U8]) -> ?WirePacket {
+	match DecodePacket(wire, opts.channels) {
+		.Ok(p) => .Some(p)
+		.Err(_) => .None
+	}
+}
+
+@Test
+fun TestLongRunWrap(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var opts2 = opts
+	opts2.maxMessagesPerPacket = 1
+	opts2.maxPacketsPerUpdate = 32
+	opts2.recvPacketsPerSec = 100000
+	opts2.recvBurstPackets = 100000
+	var a = Peer.New(opts2, 1 as U32, "127.0.0.1", 9000, 0)
+	var b = Peer.New(opts2, 1 as U32, "127.0.0.1", 9001, 0)
+	var rng = rand.Rng.Seed(555 as U64)
+	var now: I64 = 0
+	var queued: I64 = 0
+	var received: I64 = 0
+	var expected: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 200000 && received < 70000 {
+		var qcount: I64 = 0
+		for qcount < 32 && queued < 70000 {
+			if a.Stats().pendingReliable >= 1024 { break }
+			let id = queued
+			let d: List[U8] = [(id >> 24 & 0xFF) as U8, (id >> 16 & 0xFF) as U8, (id >> 8 & 0xFF) as U8, (id & 0xFF) as U8]
+			match a.QueueSend(0, d) {
+				.Ok(_) => {
+					queued += 1
+					qcount += 1
+				}
+				.Err(_) => break
+			}
+		}
+		now += 10
+		let outA = a.BuildOutgoing(now)
+		var k: I64 = 0
+		for k < outA.Len() {
+			let drop = rng.Range(0, 100) < 5
+			if !drop {
+				if let .Some(p) = RobustTestDecode(opts2, outA[k]) {
+					let msgs = b.OnPacket(p, now)
+					var m: I64 = 0
+					for m < msgs.Len() {
+						if msgs[m].0 == 0 && msgs[m].1.Len() == 4 {
+							let data = msgs[m].1
+							let id = data[0] as I64 << 24 | data[1] as I64 << 16 | data[2] as I64 << 8 | data[3] as I64
+							if id != expected {
+								t.Fail("unexpected reliable ordered id " + I64ToString(id) + " expected " + I64ToString(expected))
+								return
+							}
+							expected += 1
+							received += 1
+						}
+						m += 1
+					}
+				}
+			}
+			k += 1
+		}
+		let outB = b.BuildOutgoing(now)
+		var j: I64 = 0
+		for j < outB.Len() {
+			let drop = rng.Range(0, 100) < 5
+			if !drop {
+				if let .Some(p) = RobustTestDecode(opts2, outB[j]) {
+					_ = a.OnPacket(p, now)
+				}
+			}
+			j += 1
+		}
+		ticks += 1
+	}
+	t.Equal(queued, 70000)
+	t.Equal(received, 70000)
+}
+
+@Test
+fun TestManyClients(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 100 as U64)
+	let net = CoreTestNoLossNet()
+	let clients: List[^ClientCore] = []
+	let ups: List[^LinkSim] = []
+	let downs: List[^LinkSim] = []
+	let clientEvents: List[List[RudpEvent]] = []
+	let nClients: I64 = 65
+	var i: I64 = 0
+	for i < nClients {
+		let c = CoreTestMustClient(t, opts, "127.0.0.1", 9000, (200 + i) as U64)
+		clients.Push(c)
+		ups.Push(box LinkSim.New(net))
+		downs.Push(box LinkSim.New(net))
+		let evs: List[RudpEvent] = []
+		clientEvents.Push(evs)
+		clients[i].Connect(0)
+		i += 1
+	}
+	var now: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 500 {
+		now += 10
+		var i: I64 = 0
+		for i < nClients {
+			clients[i].Update(now)
+			let out = clients[i].TakeOutgoing()
+			var k: I64 = 0
+			for k < out.Len() {
+				ups[i].Push(out[k], now)
+				k += 1
+			}
+			i += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			let due = ups[i].TakeDue(now)
+			var k: I64 = 0
+			for k < due.Len() {
+				server.HandleDatagram("10.0.0.1", 5000 + i, due[k].data, now)
+				k += 1
+			}
+			i += 1
+		}
+		server.Update(now)
+		let sout = server.TakeOutgoing()
+		var k: I64 = 0
+		for k < sout.Len() {
+			let d = sout[k]
+			let idx = d.port - 5000
+			if idx >= 0 && idx < nClients {
+				downs[idx].Push(d, now)
+			}
+			k += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			let due = downs[i].TakeDue(now)
+			var k: I64 = 0
+			for k < due.Len() {
+				clients[i].HandleDatagram("127.0.0.1", 9000, due[k].data, now)
+				k += 1
+			}
+			i += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			let evs = clients[i].TakeEvents()
+			var k: I64 = 0
+			for k < evs.Len() {
+				clientEvents[i].Push(evs[k])
+				k += 1
+			}
+			i += 1
+		}
+		_ = server.TakeEvents()
+		var allConnected = true
+		var ci: I64 = 0
+		for ci < 64 {
+			if clients[ci].State() != .Connected {
+				allConnected = false
+			}
+			ci += 1
+		}
+		if allConnected && server.ConnectionCount() == 64 && clients[64].State() == .Disconnected {
+			break
+		}
+		ticks += 1
+	}
+	t.Equal(server.ConnectionCount(), 64)
+	t.Assert(clients[64].State() == .Disconnected, "65th client should be disconnected")
+	var deniedFound = false
+	var e: I64 = 0
+	for e < clientEvents[64].Len() {
+		if CoreTestEventIsDenied(clientEvents[64][e], DenyReason.ServerFull) {
+			deniedFound = true
+		}
+		e += 1
+	}
+	t.Assert(deniedFound, "65th client must receive Denied(ServerFull)")
+	// Each of the 64 clients sends 100 reliable ordered messages.
+	var ci: I64 = 0
+	for ci < 64 {
+		var seq: I64 = 0
+		for seq < 100 {
+			let d: List[U8] = [(ci >> 8 & 0xFF) as U8, (ci & 0xFF) as U8, (seq >> 8 & 0xFF) as U8, (seq & 0xFF) as U8]
+			match clients[ci].Send(0, d) {
+				.Ok(_) => {}
+				.Err(err) => t.Fail("client send failed: " + err.ToString())
+			}
+			seq += 1
+		}
+		ci += 1
+	}
+	let delivered: List[I64] = []
+	let nextSeq: List[I64] = []
+	ci = 0
+	for ci < 64 {
+		delivered.Push(0)
+		nextSeq.Push(0)
+		ci += 1
+	}
+	var total: I64 = 0
+	ticks = 0
+	for ticks < 5000 && total < 6400 {
+		now += 10
+		var i: I64 = 0
+		for i < nClients {
+			clients[i].Update(now)
+			let out = clients[i].TakeOutgoing()
+			var k: I64 = 0
+			for k < out.Len() {
+				ups[i].Push(out[k], now)
+				k += 1
+			}
+			i += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			let due = ups[i].TakeDue(now)
+			var k: I64 = 0
+			for k < due.Len() {
+				server.HandleDatagram("10.0.0.1", 5000 + i, due[k].data, now)
+				k += 1
+			}
+			i += 1
+		}
+		server.Update(now)
+		let sout = server.TakeOutgoing()
+		var k: I64 = 0
+		for k < sout.Len() {
+			let d = sout[k]
+			let idx = d.port - 5000
+			if idx >= 0 && idx < nClients {
+				downs[idx].Push(d, now)
+			}
+			k += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			let due = downs[i].TakeDue(now)
+			var k: I64 = 0
+			for k < due.Len() {
+				clients[i].HandleDatagram("127.0.0.1", 9000, due[k].data, now)
+				k += 1
+			}
+			i += 1
+		}
+		let sevs = server.TakeEvents()
+		var se: I64 = 0
+		for se < sevs.Len() {
+			match sevs[se] {
+				.Message(_, ch, data) => {
+					if ch == 0 && data.Len() == 4 {
+						let cidx = data[0] as I64 << 8 | data[1] as I64
+						let seq = data[2] as I64 << 8 | data[3] as I64
+						if cidx >= 0 && cidx < 64 {
+							if seq == nextSeq[cidx] {
+								nextSeq.Set(cidx, seq + 1)
+								delivered.Set(cidx, delivered[cidx] + 1)
+								total += 1
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+			se += 1
+		}
+		var i: I64 = 0
+		for i < nClients {
+			_ = clients[i].TakeEvents()
+			i += 1
+		}
+		ticks += 1
+	}
+	t.Equal(total, 6400)
+	var check: I64 = 0
+	for check < 64 {
+		t.Equal(delivered[check], 100)
+		check += 1
+	}
+}
+
+@Test
+fun TestFuzzServerCore(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 300 as U64)
+	var rng = rand.Rng.Seed(20261221 as U64)
+	var now: I64 = 0
+	var i: I64 = 0
+	for i < 20000 {
+		let choice = rng.Range(0, 10)
+		if choice < 6 {
+			let len = rng.Range(0, 1301)
+			let buf: List[U8] = []
+			var k: I64 = 0
+			for k < len {
+				buf.Push(rng.Range(0, 256) as U8)
+				k += 1
+			}
+			server.HandleDatagram("10.1.0.1", 6000 + rng.Range(0, 4) as I64, buf, now)
+		} else if choice < 8 {
+			let pkt = WirePacket.ConnectRequest{
+				protocolId: opts.protocolId
+				version: rng.Range(0, 3) as U8
+				clientNonce: rng.NextU64()
+				layoutHash: (rng.NextU64() & 0xFFFFFFFF as U64) as U32
+			}
+			let wire = RobustTestEncode(opts, pkt)
+			server.HandleDatagram("10.1.0.2", 6100, wire, now)
+		} else {
+			let cookie: List[U8] = []
+			var k: I64 = 0
+			for k < 16 {
+				cookie.Push(rng.Range(0, 256) as U8)
+				k += 1
+			}
+			let pkt = WirePacket.ChallengeResponse{
+				protocolId: opts.protocolId
+				clientNonce: rng.NextU64()
+				issuedAtMs: rng.Range(0, 10000) as U64
+				cookie: cookie
+			}
+			let wire = RobustTestEncode(opts, pkt)
+			server.HandleDatagram("10.1.0.3", 6200, wire, now)
+		}
+		if i % 100 == 99 {
+			now += 10
+			server.Update(now)
+			_ = server.TakeOutgoing()
+			_ = server.TakeEvents()
+		}
+		i += 1
+	}
+	now += 100
+	server.Update(now)
+	_ = server.TakeOutgoing()
+	_ = server.TakeEvents()
+	// A legitimate client must still be able to connect and communicate.
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 400 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.now = now
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "legitimate client should still connect after fuzz")
+	match link.client.Send(1, bytes.FromStringBytes("ok")) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("send after fuzz failed: " + err.ToString())
+	}
+	var got = false
+	var ticks: I64 = 0
+	for ticks < 100 && !got {
+		link.Step(10)
+		var e: I64 = 0
+		for e < link.serverEvents.Len() {
+			match link.serverEvents[e] {
+				.Message(_, _, data) => {
+					if bytes.ToStringBytes(data) == "ok" {
+						got = true
+					}
+				}
+				_ => {}
+			}
+			e += 1
+		}
+		ticks += 1
+	}
+	t.Assert(got, "legitimate message should arrive after fuzz")
+}

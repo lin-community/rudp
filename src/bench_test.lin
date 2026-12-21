@@ -1,0 +1,146 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+fun BenchTestPayload100(fill: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < 100 {
+		out.Push((fill + i) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchWireEncodePayload10x100B(b: ^testing.Bench) {
+	let opts = RudpOptions.Default()
+	let recs: List[MessageRecord] = []
+	var i: I64 = 0
+	for i < 10 {
+		recs.Push(MessageRecord{ channel: 0; msgId: i as U16; data: BenchTestPayload100(i) })
+		i += 1
+	}
+	let h = ConnHeader{
+		connId: 1 as U32
+		seq: 1 as U16
+		ack: 2 as U16
+		ackBits: 3 as U32
+		hasAck: true
+	}
+	let pkt = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
+	b.SetBytes(1000)
+	b.Iter(() => {
+		match EncodePacket(pkt, opts.channels) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWireDecodePayload10x100B(b: ^testing.Bench) {
+	let opts = RudpOptions.Default()
+	let recs: List[MessageRecord] = []
+	var i: I64 = 0
+	for i < 10 {
+		recs.Push(MessageRecord{ channel: 0; msgId: i as U16; data: BenchTestPayload100(i) })
+		i += 1
+	}
+	let h = ConnHeader{
+		connId: 1 as U32
+		seq: 1 as U16
+		ack: 2 as U16
+		ackBits: 3 as U32
+		hasAck: true
+	}
+	let pkt = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
+	let wire = match EncodePacket(pkt, opts.channels) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(1000)
+	b.Iter(() => {
+		match DecodePacket(wire, opts.channels) {
+			.Ok(.Payload{ records: rs }) => b.Keep(rs.Len())
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchPeerBuildOutgoing64Reliable(b: ^testing.Bench) {
+	let opts = RudpOptions.Default()
+	let peer = box Peer.New(opts, 1 as U32, "127.0.0.1", 9000, 0)
+	var i: I64 = 0
+	for i < 64 {
+		match peer.QueueSend(0, BenchTestPayload100(i)) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	let clock: List[I64] = [0]
+	b.SetBytes(6400)
+	b.Iter(() => {
+		let now = clock[0]
+		clock.Set(0, now + 3000)
+		let pkts = peer.BuildOutgoing(now)
+		b.Keep(pkts.Len())
+	})
+}
+
+fun BenchCoreRoundTripRun() -> I64 {
+	let opts = RudpOptions.Default()
+	let server = match ServerCore.New(opts, CoreTestSecret(), 1 as U64) {
+		.Ok(v) => box v
+		.Err(_) => return 0
+	}
+	let client = match ClientCore.New(opts, "127.0.0.1", 9000, 2 as U64) {
+		.Ok(v) => box v
+		.Err(_) => return 0
+	}
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	if link.client.State() != .Connected { return 0 }
+	var i: I64 = 0
+	for i < 1000 {
+		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		match link.client.Send(0, d) {
+			.Ok(_) => {}
+			.Err(_) => return 0
+		}
+		i += 1
+	}
+	var seen: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 500 && seen < 1000 {
+		let before = link.serverEvents.Len()
+		link.Step(10)
+		var e = before
+		for e < link.serverEvents.Len() {
+			match link.serverEvents[e] {
+				.Message(_, ch, data) => {
+					if ch == 0 && data.Len() == 2 {
+						seen += 1
+					}
+				}
+				_ => {}
+			}
+			e += 1
+		}
+		ticks += 1
+	}
+	seen
+}
+
+@Bench
+fun BenchCoreRoundTrip1000Msgs(b: ^testing.Bench) {
+	b.SetBytes(2000)
+	b.Iter(() => {
+		let n = BenchCoreRoundTripRun()
+		b.Keep(n)
+	})
+}
