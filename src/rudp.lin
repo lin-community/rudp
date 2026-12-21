@@ -1,0 +1,14 @@
+//! Pure-Lin reliable UDP session layer.
+//!
+//! Provides a stateless-cookie handshake, packet acknowledgements, four delivery
+//! channels (unreliable, unreliable sequenced, reliable ordered, reliable
+//! unordered), RTT/RTO estimation, keepalive/timeout handling, token-bucket
+//! rate limiting, quantization helpers, a deterministic link simulator, and
+//! Sans-IO server/client cores with thin `std.net` drivers.
+//!
+//! ## Single-owner model
+//!
+//! `RudpServer`, `RudpClient`, `ServerCore`, and `ClientCore` are NOT thread-safe.
+//! Each instance must be held and driven by exactly one owner coroutine. The
+//! library never spawns coroutines and never invokes user callbacks; all events
+//! are returned from explicit `Poll` / `TakeEvents` calls.

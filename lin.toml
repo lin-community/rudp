@@ -1,0 +1,10 @@
+[package]
+name = "rudp"
+version = "0.1.0"
+lin = ">=0.19.2"
+entry = "src"
+description = "Pure-Lin reliable UDP session layer: stateless-cookie handshake, packet acks, reliable/unreliable channels, RTT/RTO, keepalive, rate limiting, quantization helpers, and a deterministic link simulator."
+description_zh = "纯 Lin 可靠 UDP 会话层：无状态 cookie 握手、包确认、可靠/不可靠通道、RTT/RTO、保活、限速、量化工具与确定性网络模拟器。"
+license = "Apache-2.0"
+
+[dependencies]
