@@ -1,0 +1,87 @@
+//! Error, deny-reason, and disconnect-reason types for `rudp`.
+
+/// Classification of rudp configuration, I/O, and session errors.
+pub enum RudpErrorKind {
+	/// A `RudpOptions` field or a core constructor argument was invalid.
+	InvalidConfig
+	/// Binding or opening a local socket failed.
+	Bind
+	/// A malformed packet, socket, or protocol I/O failure occurred.
+	Io
+	/// A message exceeded `RudpOptions.MaxMessageBytes()`.
+	TooLarge
+	/// A reliable channel's pending backlog is full.
+	Backpressure
+	/// The requested connection or client is not connected.
+	NotConnected
+	/// A channel index is outside `options.channels`.
+	InvalidChannel
+	/// The server or client has been closed.
+	Closed
+}
+
+/// Structured error returned by all fallible `rudp` APIs.
+pub struct RudpError {
+	pub kind: RudpErrorKind
+	pub message: String
+}
+
+def RudpError {
+	/// Creates a new `RudpError` with the given `kind` and `message`.
+	pub fun New(kind: RudpErrorKind, message: String) -> RudpError {
+		RudpError{ kind: kind; message: message }
+	}
+}
+
+def RudpError: ToString {
+	pub fun ToString(self) -> String {
+		"rudp: " + self.message
+	}
+}
+
+/// Reason carried by a `CONNECT_DENY` packet (wire values `1..4`).
+pub enum DenyReason {
+	ServerFull
+	VersionMismatch
+	ChannelMismatch
+	Refused
+}
+
+def DenyReason {
+	/// Encodes this deny reason as its wire reason byte (`1..4`).
+	fun ToByte(self) -> U8 {
+		match self {
+			.ServerFull => 1 as U8
+			.VersionMismatch => 2 as U8
+			.ChannelMismatch => 3 as U8
+			.Refused => 4 as U8
+		}
+	}
+}
+
+/// Decodes a `CONNECT_DENY` reason byte (`1..4`), returning `.None` otherwise.
+fun DenyReasonFromByte(b: U8) -> ?DenyReason {
+	match b as I64 {
+		1 => .Some(.ServerFull)
+		2 => .Some(.VersionMismatch)
+		3 => .Some(.ChannelMismatch)
+		4 => .Some(.Refused)
+		_ => .None
+	}
+}
+
+/// Reason why a connection or client session ended.
+pub enum DisconnectReason {
+	/// The local endpoint called `Disconnect` or `Close`.
+	LocalClose
+	/// A `DISCONNECT` packet was received with the given peer reason byte.
+	RemoteClose(U8)
+	/// No valid packet arrived within `timeoutMs`.
+	Timeout
+	/// The client handshake did not complete within `connectTimeoutMs`.
+	ConnectTimeout
+	/// The client received a `CONNECT_DENY` from the server.
+	Denied(DenyReason)
+	/// The server called `Close()` and shut down all connections.
+	ServerShutdown
+}

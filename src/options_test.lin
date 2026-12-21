@@ -1,0 +1,157 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestDefaultOptionsValid(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	match opts.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("default options must validate: " + e.ToString())
+	}
+	t.Equal(opts.protocolId, 0x4C494E31u32)
+	t.Equal(opts.channels.Len(), 2)
+	t.Assert(opts.channels[0] == ChannelKind.ReliableOrdered, "channel 0 defaults to ReliableOrdered")
+	t.Assert(opts.channels[1] == ChannelKind.Unreliable, "channel 1 defaults to Unreliable")
+	t.Equal(opts.maxDatagramBytes, 1200)
+	t.Equal(opts.maxConnections, 64)
+	t.Equal(opts.keepAliveMs, 250)
+	t.Equal(opts.timeoutMs, 10000)
+	t.Equal(opts.connectRetryMs, 250)
+	t.Equal(opts.connectTimeoutMs, 5000)
+	t.Equal(opts.challengeTtlMs, 5000)
+	t.Equal(opts.initialRtoMs, 200)
+	t.Equal(opts.minRtoMs, 50)
+	t.Equal(opts.maxRtoMs, 2000)
+	t.Equal(opts.maxPendingReliable, 1024)
+	t.Equal(opts.maxMessagesPerPacket, 64)
+	t.Equal(opts.maxPacketsPerUpdate, 8)
+	t.Equal(opts.recvPacketsPerSec, 256)
+	t.Equal(opts.recvBurstPackets, 64)
+	t.Equal(opts.handshakePerSec, 512)
+	t.Equal(opts.handshakeBurst, 128)
+	t.Equal(opts.recvBatchMax, 256)
+	t.Equal(ChannelKind.ReliableOrdered.ToByte(), 2 as U8)
+	t.Assert(ChannelKind.ReliableOrdered.IsReliable(), "ReliableOrdered is reliable")
+	t.Assert(ChannelKind.ReliableUnordered.IsReliable(), "ReliableUnordered is reliable")
+	t.Assert(!ChannelKind.Unreliable.IsReliable(), "Unreliable is not reliable")
+	t.Assert(!ChannelKind.UnreliableSequenced.IsReliable(), "UnreliableSequenced is not reliable")
+	t.Equal(ChannelKind.Unreliable.ToByte(), 0 as U8)
+	t.Equal(ChannelKind.UnreliableSequenced.ToByte(), 1 as U8)
+	t.Equal(ChannelKind.ReliableUnordered.ToByte(), 3 as U8)
+}
+
+fun OptionsTestExpectInvalid(t: ^testing.Test, opts: RudpOptions, field: String) {
+	match opts.Validate() {
+		.Ok(_) => t.Fail("expected invalid option for field " + field)
+		.Err(e) => {
+			match e.kind {
+				.InvalidConfig => {}
+				_ => t.Fail("expected InvalidConfig for field " + field)
+			}
+			t.Assert(e.message.Contains(field), "error message for " + field + " should name the field, got: " + e.message)
+			t.Equal(e.ToString(), "rudp: " + e.message)
+		}
+	}
+}
+
+@Test
+fun TestValidateRejects(t: ^testing.Test) {
+	let base = RudpOptions.Default()
+	var o = base
+	o.channels = []
+	OptionsTestExpectInvalid(t, o, "channels")
+	o = base
+	o.channels = [.Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable]
+	OptionsTestExpectInvalid(t, o, "channels")
+	o = base
+	o.maxDatagramBytes = 575
+	OptionsTestExpectInvalid(t, o, "maxDatagramBytes")
+	o = base
+	o.maxDatagramBytes = 1473
+	OptionsTestExpectInvalid(t, o, "maxDatagramBytes")
+	o = base
+	o.maxConnections = 0
+	OptionsTestExpectInvalid(t, o, "maxConnections")
+	o = base
+	o.maxConnections = 4097
+	OptionsTestExpectInvalid(t, o, "maxConnections")
+	o = base
+	o.keepAliveMs = 9
+	OptionsTestExpectInvalid(t, o, "keepAliveMs")
+	o = base
+	o.keepAliveMs = 10001
+	OptionsTestExpectInvalid(t, o, "keepAliveMs")
+	o = base
+	o.timeoutMs = 500
+	OptionsTestExpectInvalid(t, o, "timeoutMs")
+	o = base
+	o.connectRetryMs = 0
+	OptionsTestExpectInvalid(t, o, "connectRetryMs")
+	o = base
+	o.connectTimeoutMs = 0
+	OptionsTestExpectInvalid(t, o, "connectTimeoutMs")
+	o = base
+	o.challengeTtlMs = 0
+	OptionsTestExpectInvalid(t, o, "challengeTtlMs")
+	o = base
+	o.initialRtoMs = 0
+	OptionsTestExpectInvalid(t, o, "initialRtoMs")
+	o = base
+	o.minRtoMs = 0
+	OptionsTestExpectInvalid(t, o, "minRtoMs")
+	o = base
+	o.maxRtoMs = 49
+	OptionsTestExpectInvalid(t, o, "maxRtoMs")
+	o = base
+	o.maxPendingReliable = -1
+	OptionsTestExpectInvalid(t, o, "maxPendingReliable")
+	o = base
+	o.maxMessagesPerPacket = 0
+	OptionsTestExpectInvalid(t, o, "maxMessagesPerPacket")
+	o = base
+	o.maxMessagesPerPacket = 256
+	OptionsTestExpectInvalid(t, o, "maxMessagesPerPacket")
+	o = base
+	o.maxPacketsPerUpdate = 0
+	OptionsTestExpectInvalid(t, o, "maxPacketsPerUpdate")
+	o = base
+	o.recvPacketsPerSec = 0
+	OptionsTestExpectInvalid(t, o, "recvPacketsPerSec")
+	o = base
+	o.recvBurstPackets = 0
+	OptionsTestExpectInvalid(t, o, "recvBurstPackets")
+	o = base
+	o.handshakePerSec = 0
+	OptionsTestExpectInvalid(t, o, "handshakePerSec")
+	o = base
+	o.handshakeBurst = 0
+	OptionsTestExpectInvalid(t, o, "handshakeBurst")
+	o = base
+	o.recvBatchMax = 0
+	OptionsTestExpectInvalid(t, o, "recvBatchMax")
+}
+
+@Test
+fun TestChannelLayoutHashVectors(t: ^testing.Test) {
+	var o = RudpOptions.Default()
+	o.channels = [.ReliableOrdered, .Unreliable]
+	t.Equal(o.ChannelLayoutHash(), 0x5D7B8C9Fu32)
+	o.channels = [.ReliableOrdered]
+	t.Equal(o.ChannelLayoutHash(), 0x070C6045u32)
+	o.channels = [.Unreliable]
+	t.Equal(o.ChannelLayoutHash(), 0x050C5D1Fu32)
+	o.channels = [.ReliableOrdered, .Unreliable, .UnreliableSequenced, .ReliableUnordered]
+	t.Equal(o.ChannelLayoutHash(), 0xC4EBF73Bu32)
+}
+
+@Test
+fun TestMaxMessageBytes(t: ^testing.Test) {
+	let o = RudpOptions.Default()
+	t.Equal(o.MaxMessageBytes(), 1178)
+	var o2 = o
+	o2.maxDatagramBytes = 576
+	t.Equal(o2.MaxMessageBytes(), 554)
+	o2.maxDatagramBytes = 1472
+	t.Equal(o2.MaxMessageBytes(), 1450)
+}

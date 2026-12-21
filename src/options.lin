@@ -1,0 +1,208 @@
+//! Configuration options, channel kinds, and validation for `rudp`.
+
+/// Maximum number of unacknowledged reliable messages in flight per channel.
+pub const RELIABLE_WINDOW: I64 = 256
+
+/// Maximum number of channels supported by a single `RudpOptions` layout.
+pub const MAX_CHANNELS: I64 = 16
+
+/// Default application protocol identifier (`"LIN1"`).
+pub const DEFAULT_PROTOCOL_ID: U32 = 0x4C494E31u32
+
+/// Delivery semantics of one channel slot.
+pub enum ChannelKind {
+	/// Best-effort delivery with no ordering or deduplication.
+	Unreliable
+	/// Best-effort delivery where stale packets are dropped based on packet seq.
+	UnreliableSequenced
+	/// Reliable delivery in strict message order.
+	ReliableOrdered
+	/// Reliable delivery with deduplication but no ordering guarantee.
+	ReliableUnordered
+}
+
+def ChannelKind {
+	/// Encodes this channel kind as its wire byte (`0..3`).
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Unreliable => 0 as U8
+			.UnreliableSequenced => 1 as U8
+			.ReliableOrdered => 2 as U8
+			.ReliableUnordered => 3 as U8
+		}
+	}
+
+	/// Returns `true` for `ReliableOrdered` and `ReliableUnordered`.
+	pub fun IsReliable(self) -> Bool {
+		match self {
+			.Unreliable => false
+			.UnreliableSequenced => false
+			.ReliableOrdered => true
+			.ReliableUnordered => true
+		}
+	}
+}
+
+/// Decodes a channel kind wire byte (`0..3`), returning `.None` for other values.
+fun ChannelKindFromByte(b: U8) -> ?ChannelKind {
+	match b as I64 {
+		0 => .Some(.Unreliable)
+		1 => .Some(.UnreliableSequenced)
+		2 => .Some(.ReliableOrdered)
+		3 => .Some(.ReliableUnordered)
+		_ => .None
+	}
+}
+
+/// Full configuration for a `rudp` server or client endpoint.
+pub struct RudpOptions {
+	/// Application-defined magic number; both endpoints must agree. Default `0x4C494E31`.
+	pub protocolId: U32
+	/// Channel layout; list index is the wire channel id. Default `[ReliableOrdered, Unreliable]`.
+	pub channels: List[ChannelKind]
+	/// Maximum UDP datagram size in bytes; allowed `[576, 1472]`. Default `1200`.
+	pub maxDatagramBytes: I64
+	/// Maximum concurrent connections on a server; allowed `[1, 4096]`. Default `64`.
+	pub maxConnections: I64
+	/// Keepalive interval in milliseconds; allowed `[10, 10000]`. Default `250`.
+	pub keepAliveMs: I64
+	/// Peer idle timeout in milliseconds; must be `> keepAliveMs * 2`. Default `10000`.
+	pub timeoutMs: I64
+	/// Client handshake retry interval in milliseconds. Default `250`.
+	pub connectRetryMs: I64
+	/// Client handshake timeout in milliseconds. Default `5000`.
+	pub connectTimeoutMs: I64
+	/// Challenge validity window in milliseconds. Default `5000`.
+	pub challengeTtlMs: I64
+	/// Initial RTO before any RTT sample, in milliseconds. Default `200`.
+	pub initialRtoMs: I64
+	/// Minimum RTO in milliseconds. Default `50`.
+	pub minRtoMs: I64
+	/// Maximum RTO in milliseconds; must be `>= minRtoMs`. Default `2000`.
+	pub maxRtoMs: I64
+	/// Per-channel backlog limit outside the reliable window. Default `1024`.
+	pub maxPendingReliable: I64
+	/// Maximum records per `PAYLOAD` packet; allowed `[1, 255]`. Default `64`.
+	pub maxMessagesPerPacket: I64
+	/// Maximum data packets emitted per peer per `Update`. Default `8`.
+	pub maxPacketsPerUpdate: I64
+	/// Per-connection inbound token refill rate (packets per second). Default `256`.
+	pub recvPacketsPerSec: I64
+	/// Per-connection inbound token bucket capacity. Default `64`.
+	pub recvBurstPackets: I64
+	/// Global handshake token refill rate (packets per second). Default `512`.
+	pub handshakePerSec: I64
+	/// Global handshake token bucket capacity. Default `128`.
+	pub handshakeBurst: I64
+	/// Maximum datagrams handled per `Poll` call. Default `256`.
+	pub recvBatchMax: I64
+}
+
+def RudpOptions {
+	/// Returns the default configuration.
+	pub fun Default() -> RudpOptions {
+		let channels: List[ChannelKind] = [.ReliableOrdered, .Unreliable]
+		RudpOptions{
+			protocolId: DEFAULT_PROTOCOL_ID
+			channels: channels
+			maxDatagramBytes: 1200
+			maxConnections: 64
+			keepAliveMs: 250
+			timeoutMs: 10000
+			connectRetryMs: 250
+			connectTimeoutMs: 5000
+			challengeTtlMs: 5000
+			initialRtoMs: 200
+			minRtoMs: 50
+			maxRtoMs: 2000
+			maxPendingReliable: 1024
+			maxMessagesPerPacket: 64
+			maxPacketsPerUpdate: 8
+			recvPacketsPerSec: 256
+			recvBurstPackets: 64
+			handshakePerSec: 512
+			handshakeBurst: 128
+			recvBatchMax: 256
+		}
+	}
+
+	/// Validates every option range, returning `.InvalidConfig` naming the offending field.
+	pub fun Validate(self) -> Unit ! RudpError {
+		let n = self.channels.Len()
+		if n == 0 || n > MAX_CHANNELS {
+			return .Err(RudpError.New(.InvalidConfig, "channels count must be in [1, " + I64ToString(MAX_CHANNELS) + "]"))
+		}
+		if self.maxDatagramBytes < 576 || self.maxDatagramBytes > 1472 {
+			return .Err(RudpError.New(.InvalidConfig, "maxDatagramBytes must be in [576, 1472]"))
+		}
+		if self.maxConnections < 1 || self.maxConnections > 4096 {
+			return .Err(RudpError.New(.InvalidConfig, "maxConnections must be in [1, 4096]"))
+		}
+		if self.keepAliveMs < 10 || self.keepAliveMs > 10000 {
+			return .Err(RudpError.New(.InvalidConfig, "keepAliveMs must be in [10, 10000]"))
+		}
+		if self.timeoutMs <= self.keepAliveMs * 2 {
+			return .Err(RudpError.New(.InvalidConfig, "timeoutMs must be greater than keepAliveMs * 2"))
+		}
+		if self.connectRetryMs < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "connectRetryMs must be >= 1"))
+		}
+		if self.connectTimeoutMs < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "connectTimeoutMs must be >= 1"))
+		}
+		if self.challengeTtlMs < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "challengeTtlMs must be >= 1"))
+		}
+		if self.initialRtoMs < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "initialRtoMs must be >= 1"))
+		}
+		if self.minRtoMs < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "minRtoMs must be >= 1"))
+		}
+		if self.maxRtoMs < self.minRtoMs {
+			return .Err(RudpError.New(.InvalidConfig, "maxRtoMs must be >= minRtoMs"))
+		}
+		if self.maxPendingReliable < 0 {
+			return .Err(RudpError.New(.InvalidConfig, "maxPendingReliable must be >= 0"))
+		}
+		if self.maxMessagesPerPacket < 1 || self.maxMessagesPerPacket > 255 {
+			return .Err(RudpError.New(.InvalidConfig, "maxMessagesPerPacket must be in [1, 255]"))
+		}
+		if self.maxPacketsPerUpdate < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "maxPacketsPerUpdate must be >= 1"))
+		}
+		if self.recvPacketsPerSec < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "recvPacketsPerSec must be >= 1"))
+		}
+		if self.recvBurstPackets < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "recvBurstPackets must be >= 1"))
+		}
+		if self.handshakePerSec < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "handshakePerSec must be >= 1"))
+		}
+		if self.handshakeBurst < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "handshakeBurst must be >= 1"))
+		}
+		if self.recvBatchMax < 1 {
+			return .Err(RudpError.New(.InvalidConfig, "recvBatchMax must be >= 1"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns the largest application message payload in bytes (`maxDatagramBytes - 22`).
+	pub fun MaxMessageBytes(self) -> I64 {
+		self.maxDatagramBytes - 22
+	}
+
+	/// Computes the FNV-1a 32-bit hash of the channel layout in order.
+	pub fun ChannelLayoutHash(self) -> U32 {
+		var h: U32 = 0x811C9DC5u32
+		var i: I64 = 0
+		for i < self.channels.Len() {
+			h = h ^ self.channels[i].ToByte() as U32
+			h = h * 0x01000193u32
+			i += 1
+		}
+		h
+	}
+}
