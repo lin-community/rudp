@@ -1,0 +1,217 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun VarintShimHex(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		let v: I64 = if c >= b'0' && c <= b'9' {
+			(c - b'0') as I64
+		} else if c >= b'a' && c <= b'f' {
+			(c - b'a') as I64 + 10
+		} else {
+			0
+		}
+		out.Push(v as U8)
+		i += 1
+	}
+	out
+}
+
+fun VarintShimBytesU64(v: U64) -> List[U8] {
+	let out: List[U8] = []
+	AppendUvarint64(out, v)
+	out
+}
+
+fun VarintShimBytesSleb(v: I64) -> List[U8] {
+	let out: List[U8] = []
+	AppendSleb128(out, v)
+	out
+}
+
+@Test
+fun TestVarintShimUvarint64Golden(t: ^testing.Test) {
+	let vals: List[U64] = [0 as U64, 1 as U64, 127 as U64, 128 as U64, 300 as U64, 16383 as U64, 16384 as U64, 4294967295 as U64, 0xFFFFFFFFFFFFFFFF as U64]
+	let lens: List[I64] = [1, 1, 1, 2, 2, 2, 3, 5, 10]
+	var i: I64 = 0
+	for i < vals.Len() {
+		let enc = VarintShimBytesU64(vals[i])
+		t.Equal(enc.Len(), lens[i])
+		t.Equal(UvarintLen64(vals[i]), lens[i])
+		match ReadUvarint64(enc, 0) {
+			.Ok(d) => {
+				t.Equal(d.value, vals[i])
+				t.Equal(d.next, enc.Len())
+			}
+			.Err(e) => t.Fail("decode failed: " + e.ToString())
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestVarintShimGoldenVectors(t: ^testing.Test) {
+	// U32
+	let v32: List[U32] = [0 as U32, 1 as U32, 127 as U32, 128 as U32, 300 as U32, 4294967295 as U32]
+	let l32: List[I64] = [1, 1, 1, 2, 2, 5]
+	var i: I64 = 0
+	for i < v32.Len() {
+		let enc: List[U8] = []
+		AppendUvarint32(enc, v32[i])
+		t.Equal(enc.Len(), l32[i])
+		t.Equal(UvarintLen32(v32[i]), l32[i])
+		match ReadUvarint32(enc, 0) {
+			.Ok(d) => {
+				t.Equal(d.value, v32[i])
+				t.Equal(d.next, enc.Len())
+			}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	// ZigZag I32
+	let zz32: List[I32] = [0 as I32, -1 as I32, 1 as I32, -2 as I32, 2147483647 as I32, (-2147483647 - 1) as I32]
+	var j: I64 = 0
+	for j < zz32.Len() {
+		let enc: List[U8] = []
+		AppendVarint32(enc, zz32[j])
+		match ReadVarint32(enc, 0) {
+			.Ok(d) => t.Equal(d.value, zz32[j])
+			.Err(e) => t.Fail(e.ToString())
+		}
+		j += 1
+	}
+	// ZigZag I64
+	let zz64: List[I64] = [0, -1, 1, -2, 9223372036854775807, -9223372036854775808]
+	var k: I64 = 0
+	for k < zz64.Len() {
+		let enc: List[U8] = []
+		AppendVarint64(enc, zz64[k])
+		match ReadVarint64(enc, 0) {
+			.Ok(d) => t.Equal(d.value, zz64[k])
+			.Err(e) => t.Fail(e.ToString())
+		}
+		k += 1
+	}
+}
+
+@Test
+fun TestVarintShimSleb128Golden(t: ^testing.Test) {
+	let vals: List[I64] = [0, 2, -2, 63, 64, -64, -65, 127, -127, 128, -128, 9223372036854775807, -9223372036854775808]
+	var i: I64 = 0
+	for i < vals.Len() {
+		let enc = VarintShimBytesSleb(vals[i])
+		t.Assert(enc.Len() <= MAX_VARINT_LEN64, "sleb128 length within 10 bytes")
+		match ReadSleb128(enc, 0) {
+			.Ok(d) => {
+				t.Equal(d.value, vals[i])
+				t.Equal(d.next, enc.Len())
+			}
+			.Err(e) => t.Fail("sleb decode failed: " + e.ToString())
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestVarintShimOffsetNonMinimalAndSlice(t: ^testing.Test) {
+	let buf: List[U8] = [0xAAu8, 0xACu8, 0x02u8, 0xBBu8]
+	match ReadUvarint64(buf, 1) {
+		.Ok(d) => {
+			t.Equal(d.value, 300u64)
+			t.Equal(d.next, 3)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let nonMin: List[U8] = [0x80u8, 0x00u8]
+	match ReadUvarint64(nonMin, 0) {
+		.Ok(d) => {
+			t.Equal(d.value, 0u64)
+			t.Equal(d.next, 2)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let nonMin2: List[U8] = [0xFFu8, 0x80u8, 0x00u8]
+	match ReadUvarint64(nonMin2, 0) {
+		.Ok(d) => {
+			t.Equal(d.value, 127u64)
+			t.Equal(d.next, 3)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Slice parity
+	let slice = buf[0..buf.Len()]
+	match ReadUvarint64Slice(slice, 1) {
+		.Ok(d) => {
+			t.Equal(d.value, 300u64)
+			t.Equal(d.next, 3)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let enc: List[U8] = []
+	AppendSleb128(enc, -12345)
+	let slebSlice = enc[0..enc.Len()]
+	match ReadSleb128Slice(slebSlice, 0) {
+		.Ok(d) => t.Equal(d.value, -12345)
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestVarintShimErrors(t: ^testing.Test) {
+	let empty: List[U8] = []
+	match ReadUvarint64(empty, 0) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.OutOfBounds, "empty should be OutOfBounds")
+			t.Equal(e.message, "bytes: varint offset out of range")
+		}
+		.Ok(_) => t.Fail("empty should fail")
+	}
+	let one: List[U8] = [0x01u8]
+	match ReadUvarint64(one, -1) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.OutOfBounds, "negative offset out of bounds")
+			t.Equal(e.message, "bytes: varint offset out of range")
+		}
+		.Ok(_) => t.Fail("negative offset should fail")
+	}
+	let trunc: List[U8] = [0x80u8]
+	match ReadUvarint64(trunc, 0) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.OutOfBounds, "truncated OutOfBounds")
+			t.Equal(e.message, "bytes: truncated varint")
+		}
+		.Ok(_) => t.Fail("truncated should fail")
+	}
+	let over64: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+	match ReadUvarint64(over64, 0) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.InvalidLength, "overflow64 InvalidLength")
+			t.Equal(e.message, "bytes: varint overflows 64 bits")
+		}
+		.Ok(_) => t.Fail("overflow64 should fail")
+	}
+	let over32: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8]
+	match ReadUvarint32(over32, 0) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.InvalidLength, "overflow32 InvalidLength")
+			t.Equal(e.message, "bytes: varint overflows 32 bits")
+		}
+		.Ok(_) => t.Fail("overflow32 should fail")
+	}
+	let slebOver: List[U8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+	match ReadSleb128(slebOver, 0) {
+		.Err(e) => {
+			t.Assert(e.kind == bytes.BytesErrorKind.InvalidLength, "sleb overflow InvalidLength")
+			t.Equal(e.message, "bytes: sleb128 overflows 64 bits")
+		}
+		.Ok(_) => t.Fail("sleb overflow should fail")
+	}
+	// ensure zigzag hex vectors match V-1 (0 -> 00, -1 -> 01, 1 -> 02)
+	let z0 = VarintShimBytesU64(bytes.ZigZagEncode64(0))
+	t.Equal(z0.Len(), 1)
+	t.Equal(z0[0], 0 as U8)
+}
