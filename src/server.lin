@@ -1,0 +1,152 @@
+//! `std.net.UdpSocket` driver for `ServerCore` (single-owner, blocking-with-timeout poll model).
+
+@file:When(BuildTarget.HAS_NET)
+
+import bytes
+import std.net
+import std.rand
+import std.time
+
+/// Single-owner UDP server driver.
+pub struct RudpServer {
+	sock: net.UdpSocket
+	core: ServerCore
+	epoch: time.Instant
+	closed: Bool
+}
+
+def RudpServer {
+	/// Binds an IPv4 UDP socket on `host:port` (`port 0` chooses an ephemeral port).
+	pub fun Bind(host: String, port: I64, opts: RudpOptions) -> RudpServer ! RudpError {
+		let secret = match rand.RandomBytes(32) {
+			.Ok(b) => b
+			.Err(_) => return .Err(RudpError.New(.Io, "failed to obtain random secret"))
+		}
+		let seed = match rand.RandomU64() {
+			.Ok(v) => v
+			.Err(_) => return .Err(RudpError.New(.Io, "failed to obtain random seed"))
+		}
+		var sock = match net.UdpSocket.Bind(host, port) {
+			.Ok(s) => s
+			.Err(msg) => return .Err(RudpError.New(.Bind, msg))
+		}
+		let core = match ServerCore.New(opts, secret, seed) {
+			.Ok(c) => c
+			.Err(e) => {
+				sock.Close()
+				return .Err(e)
+			}
+		}
+		.Ok(RudpServer{
+			sock: sock
+			core: core
+			epoch: time.Instant.Now()
+			closed: false
+		})
+	}
+
+	/// Returns the actual bound UDP port.
+	pub fun Port(self) -> I64 {
+		self.sock.Port()
+	}
+
+	fun SendPending(var self) {
+		let out = self.core.TakeOutgoing()
+		var i: I64 = 0
+		for i < out.Len() {
+			let d = out[i]
+			match self.sock.SendTo(bytes.ToStringBytes(d.data), d.host, d.port) {
+				.Ok(_) => {}
+				.Err(_) => self.core.NoteSendError()
+			}
+			i += 1
+		}
+	}
+
+	/// Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
+	/// updates cores/timers, sends pending outgoing datagrams, and returns new events.
+	pub fun Poll(var self, timeoutMs: I64) -> List[RudpEvent] ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "server is closed")) }
+		var first = true
+		var n: I64 = 0
+		let maxBytes = self.core.opts.maxDatagramBytes
+		let batchMax = self.core.opts.recvBatchMax
+		for {
+			let wait = if first {
+				if timeoutMs > 1 {
+					timeoutMs
+				} else {
+					1
+				}
+			} else {
+				1
+			}
+			self.sock.SetReadTimeoutMs(wait)
+			match self.sock.RecvFrom(maxBytes + 1) {
+				.Ok(pkt) => {
+					let nowMs = self.epoch.Elapsed().AsMillis()
+					let data = bytes.FromStringBytes(pkt.data)
+					if data.Len() > maxBytes {
+						self.core.NoteMalformed()
+					} else {
+						self.core.HandleDatagram(pkt.host, pkt.port, data, nowMs)
+					}
+					n += 1
+					first = false
+					if n >= batchMax { break }
+				}
+				.Err(_) => {
+					self.core.NoteRecvError()
+					break
+				}
+			}
+		}
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Update(nowMs)
+		self.SendPending()
+		.Ok(self.core.TakeEvents())
+	}
+
+	/// Queues an application message; delivered on the next `Poll` or `Flush`.
+	pub fun Send(var self, connId: U32, channel: I64, data: List[U8]) -> Unit ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "server is closed")) }
+		self.core.Send(connId, channel, data)
+	}
+
+	/// Updates timers and immediately sends all pending outgoing datagrams without receiving.
+	pub fun Flush(var self) -> Unit ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "server is closed")) }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Update(nowMs)
+		self.SendPending()
+		.Ok(.())
+	}
+
+	/// Sends a disconnect to `connId` (three copies) and forgets the connection.
+	pub fun Disconnect(var self, connId: U32) {
+		if self.closed { return }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Disconnect(connId, nowMs)
+		self.SendPending()
+	}
+
+	/// Sends `ServerShutdown` disconnects to every connection, flushes them, and closes the socket.
+	pub fun Close(var self) {
+		if self.closed { return }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.DisconnectAll(DisconnectReason.ServerShutdown, nowMs)
+		self.SendPending()
+		self.sock.Close()
+		self.closed = true
+	}
+
+	/// Returns stats for `connId`, or `.None` if unknown.
+	pub fun ConnStatsOf(self, connId: U32) -> ?ConnStats {
+		self.core.ConnStatsOf(connId)
+	}
+
+	/// Returns server-wide statistics.
+	pub fun Stats(self) -> ServerStats {
+		self.core.Stats()
+	}
+}

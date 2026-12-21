@@ -1,0 +1,190 @@
+//! `std.net.UdpSocket` driver for `ClientCore` (single-owner, blocking-with-timeout poll model).
+
+@file:When(BuildTarget.HAS_NET)
+
+import bytes
+import std.net
+import std.rand
+import std.time
+
+/// Single-owner UDP client driver.
+pub struct RudpClient {
+	sock: net.UdpSocket
+	core: ClientCore
+	epoch: time.Instant
+	closed: Bool
+}
+
+fun ClientReasonText(reason: DisconnectReason) -> String {
+	match reason {
+		.LocalClose => "local close"
+		.RemoteClose(b) => "remote close " + I64ToString(b as I64)
+		.Timeout => "timeout"
+		.ConnectTimeout => "connect timeout"
+		.Denied(d) => {
+			match d {
+				.ServerFull => "denied: server full"
+				.VersionMismatch => "denied: version mismatch"
+				.ChannelMismatch => "denied: channel mismatch"
+				.Refused => "denied: refused"
+			}
+		}
+		.ServerShutdown => "server shutdown"
+	}
+}
+
+def RudpClient {
+	/// Resolves `host` if needed, binds `0.0.0.0:0`, creates the core, and queues the initial request.
+	pub fun Connect(host: String, port: I64, opts: RudpOptions) -> RudpClient ! RudpError {
+		let seed = match rand.RandomU64() {
+			.Ok(v) => v
+			.Err(_) => return .Err(RudpError.New(.Io, "failed to obtain random seed"))
+		}
+		let resolved = match net.ResolveHost(host) {
+			.Ok(v) => v
+			.Err(msg) => return .Err(RudpError.New(.Io, msg))
+		}
+		var sock = match net.UdpSocket.Bind("0.0.0.0", 0) {
+			.Ok(s) => s
+			.Err(msg) => return .Err(RudpError.New(.Bind, msg))
+		}
+		let core = match ClientCore.New(opts, resolved, port, seed) {
+			.Ok(c) => c
+			.Err(e) => {
+				sock.Close()
+				return .Err(e)
+			}
+		}
+		var client = RudpClient{
+			sock: sock
+			core: core
+			epoch: time.Instant.Now()
+			closed: false
+		}
+		let nowMs = client.epoch.Elapsed().AsMillis()
+		client.core.Connect(nowMs)
+		client.SendPending()
+		.Ok(client)
+	}
+
+	/// Blocking convenience: polls until connected or the handshake fails (`NotConnected`).
+	pub fun ConnectBlocking(host: String, port: I64, opts: RudpOptions) -> RudpClient ! RudpError {
+		var client = try RudpClient.Connect(host, port, opts)
+		for {
+			let evs = try client.Poll(10)
+			var i: I64 = 0
+			for i < evs.Len() {
+				match evs[i] {
+					.Connected(_) => return .Ok(client)
+					.Disconnected(_, reason) => {
+						return .Err(RudpError.New(.NotConnected, "connect failed: " + ClientReasonText(reason)))
+					}
+					.Message(_, _, _) => {}
+				}
+				i += 1
+			}
+			if client.State() == .Connected { return .Ok(client) }
+			if client.State() == .Disconnected {
+				return .Err(RudpError.New(.NotConnected, "connect failed: disconnected"))
+			}
+		}
+		.Err(RudpError.New(.NotConnected, "unreachable"))
+	}
+
+	fun SendPending(var self) {
+		let out = self.core.TakeOutgoing()
+		var i: I64 = 0
+		for i < out.Len() {
+			let d = out[i]
+			match self.sock.SendTo(bytes.ToStringBytes(d.data), d.host, d.port) {
+				.Ok(_) => {}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+	}
+
+	/// Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
+	/// updates the core/timers, sends pending outgoing datagrams, and returns new events.
+	pub fun Poll(var self, timeoutMs: I64) -> List[RudpEvent] ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "client is closed")) }
+		var first = true
+		var n: I64 = 0
+		let maxBytes = self.core.opts.maxDatagramBytes
+		let batchMax = self.core.opts.recvBatchMax
+		for {
+			let wait = if first {
+				if timeoutMs > 1 {
+					timeoutMs
+				} else {
+					1
+				}
+			} else {
+				1
+			}
+			self.sock.SetReadTimeoutMs(wait)
+			match self.sock.RecvFrom(maxBytes + 1) {
+				.Ok(pkt) => {
+					let nowMs = self.epoch.Elapsed().AsMillis()
+					let data = bytes.FromStringBytes(pkt.data)
+					if data.Len() <= maxBytes {
+						self.core.HandleDatagram(pkt.host, pkt.port, data, nowMs)
+					}
+					n += 1
+					first = false
+					if n >= batchMax { break }
+				}
+				.Err(_) => {
+					break
+				}
+			}
+		}
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Update(nowMs)
+		self.SendPending()
+		.Ok(self.core.TakeEvents())
+	}
+
+	/// Queues an application message; delivered on the next `Poll` or `Flush`.
+	pub fun Send(var self, channel: I64, data: List[U8]) -> Unit ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "client is closed")) }
+		self.core.Send(channel, data)
+	}
+
+	/// Updates timers and immediately sends all pending outgoing datagrams without receiving.
+	pub fun Flush(var self) -> Unit ! RudpError {
+		if self.closed { return .Err(RudpError.New(.Closed, "client is closed")) }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Update(nowMs)
+		self.SendPending()
+		.Ok(.())
+	}
+
+	/// Sends a disconnect packet if connected and marks the client disconnected.
+	pub fun Disconnect(var self) {
+		if self.closed { return }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Disconnect(nowMs)
+		self.SendPending()
+	}
+
+	/// Disconnects if needed, flushes, and closes the UDP socket (idempotent).
+	pub fun Close(var self) {
+		if self.closed { return }
+		let nowMs = self.epoch.Elapsed().AsMillis()
+		self.core.Disconnect(nowMs)
+		self.SendPending()
+		self.sock.Close()
+		self.closed = true
+	}
+
+	/// Returns the client lifecycle state.
+	pub fun State(self) -> ClientState {
+		self.core.State()
+	}
+
+	/// Returns connection statistics while connected, or `.None`.
+	pub fun Stats(self) -> ?ConnStats {
+		self.core.Stats()
+	}
+}

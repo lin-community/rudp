@@ -1,0 +1,338 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.net
+import std.rand
+import std.strings
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_NET)
+fun NetTestBindServer(t: ^testing.Test, host: String, opts: RudpOptions) -> RudpServer {
+	match RudpServer.Bind(host, 0, opts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("server bind failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+fun NetTestConnectClient(t: ^testing.Test, host: String, port: I64, opts: RudpOptions) -> RudpClient {
+	match RudpClient.Connect(host, port, opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("client connect failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+fun NetTestPumpConnect(t: ^testing.Test, var server: RudpServer, var client: RudpClient) -> U32 {
+	var foundId: U32 = 0 as U32
+	var i: I64 = 0
+	for i < 500 {
+		match server.Poll(1) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("server poll failed: " + e.ToString())
+				return 0 as U32
+			}
+		}
+		match client.Poll(1) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Connected(cid) => {
+							foundId = cid
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(e) => {
+				t.Fail("client poll failed: " + e.ToString())
+				return 0 as U32
+			}
+		}
+		if client.State() == .Connected && server.Stats().connections == 1 && foundId != 0 as U32 {
+			return foundId
+		}
+		i += 1
+	}
+	t.Fail("loopback handshake did not complete")
+	0 as U32
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackHandshakeAndEcho(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let connId = NetTestPumpConnect(t, var server, var client)
+	t.Assert(connId != 0 as U32, "handshake should complete")
+	var i: I64 = 0
+	for i < 100 {
+		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		match client.Send(0, d) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("client reliable send failed: " + e.ToString())
+		}
+		let u: List[U8] = [i as U8]
+		match client.Send(1, u) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("client unreliable send failed: " + e.ToString())
+		}
+		i += 1
+	}
+	match client.Flush() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client flush failed: " + e.ToString())
+	}
+	var reliableGot: List[I64] = []
+	var unreliableCount: I64 = 0
+	var serverEchoed: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 600 && (reliableGot.Len() < 100 || unreliableCount < 100) {
+		match server.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(cid, ch, data) => {
+							serverEchoed += 1
+							match server.Send(cid, ch, data) {
+								.Ok(_) => {}
+								.Err(err) => t.Fail("server echo send failed: " + err.ToString())
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("server poll failed: " + err.ToString())
+		}
+		match server.Flush() {
+			.Ok(_) => {}
+			.Err(err) => t.Fail("server flush failed: " + err.ToString())
+		}
+		match client.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(cid, ch, data) => {
+							_ = cid
+							if ch == 0 && data.Len() == 2 {
+								let v = data[0] as I64 << 8 | data[1] as I64
+								reliableGot.Push(v)
+							} else if ch == 1 && data.Len() == 1 {
+								unreliableCount += 1
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("client poll failed: " + err.ToString())
+		}
+		ticks += 1
+	}
+	t.Equal(serverEchoed, 200)
+	t.Equal(reliableGot.Len(), 100)
+	var k: I64 = 0
+	for k < reliableGot.Len() {
+		t.Equal(reliableGot[k], k)
+		k += 1
+	}
+	t.Equal(unreliableCount, 100)
+	client.Close()
+	server.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackServerClose(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let connId = NetTestPumpConnect(t, var server, var client)
+	t.Assert(connId != 0 as U32, "handshake should complete")
+	let serverConnId = server.Stats().connections
+	t.Equal(serverConnId, 1)
+	server.Close()
+	var foundRemote = false
+	var ticks: I64 = 0
+	for ticks < 200 && !foundRemote {
+		match client.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					if CoreTestEventIsRemoteClose(evs[e], connId, 2 as U8) {
+						foundRemote = true
+					}
+					e += 1
+				}
+			}
+			.Err(_) => {}
+		}
+		ticks += 1
+	}
+	t.Assert(foundRemote, "client should receive RemoteClose(2) on server Close")
+	client.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackClientTimeout(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	opts.keepAliveMs = 50
+	opts.timeoutMs = 500
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let connId = NetTestPumpConnect(t, var server, var client)
+	t.Assert(connId != 0 as U32, "handshake should complete")
+	// Stop polling the server; client must time out on its own.
+	let startNs = time.NowNanos()
+	var foundTimeout = false
+	var ticks: I64 = 0
+	for ticks < 400 && !foundTimeout {
+		match client.Poll(5) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					if CoreTestEventIsTimeout(evs[e], connId) {
+						foundTimeout = true
+					}
+					e += 1
+				}
+			}
+			.Err(_) => {}
+		}
+		ticks += 1
+	}
+	let elapsedMs = time.ElapsedNanos(startNs) / 1000000
+	t.Assert(foundTimeout, "client should emit Timeout event")
+	t.Assert(elapsedMs < 3500, "client timeout test should finish under 4 seconds, took " + I64ToString(elapsedMs) + "ms")
+	t.Assert(client.State() == .Disconnected, "client state should be Disconnected")
+	client.Close()
+	server.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackOversizeDatagramDropped(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(msg) => {
+			t.Fail("raw bind failed: " + msg)
+			panic "unreachable"
+		}
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 1300 {
+		sb.AppendByte(b'A')
+		i += 1
+	}
+	match raw.SendTo(sb.Build(), "127.0.0.1", port) {
+		.Ok(_) => {}
+		.Err(msg) => t.Fail("raw send failed: " + msg)
+	}
+	match server.Poll(20) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("server poll failed: " + e.ToString())
+	}
+	t.Assert(server.Stats().droppedMalformed >= 1, "oversize datagram must increment droppedMalformed")
+	raw.Close()
+	server.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackGarbageNoPanic(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(msg) => {
+			t.Fail("raw bind failed: " + msg)
+			panic "unreachable"
+		}
+	}
+	var rng = rand.Rng.Seed(20261221 as U64)
+	var i: I64 = 0
+	for i < 1000 {
+		let len = rng.Range(0, 1200)
+		let sb = StringBuilder.New()
+		var k: I64 = 0
+		for k < len {
+			sb.AppendByte(rng.Range(0, 256) as U8)
+			k += 1
+		}
+		_ = raw.SendTo(sb.Build(), "127.0.0.1", port)
+		if i % 10 == 9 {
+			match server.Poll(1) {
+				.Ok(_) => {}
+				.Err(_) => {}
+			}
+		}
+		i += 1
+	}
+	match server.Poll(10) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+	// Normal client connection must still work after garbage.
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let cid = NetTestPumpConnect(t, var server, var client)
+	t.Assert(cid != 0 as U32, "handshake after garbage should work")
+	match client.Send(1, bytes.FromStringBytes("ok")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("send after garbage failed: " + e.ToString())
+	}
+	match client.Flush() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("flush after garbage failed: " + e.ToString())
+	}
+	var gotMessage = false
+	var ticks: I64 = 0
+	for ticks < 100 && !gotMessage {
+		match server.Poll(5) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(_, _, data) => {
+							if bytes.ToStringBytes(data) == "ok" {
+								gotMessage = true
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(_) => {}
+		}
+		ticks += 1
+	}
+	t.Assert(gotMessage, "normal message should arrive after garbage flood")
+	raw.Close()
+	client.Close()
+	server.Close()
+}
