@@ -8,5 +8,5 @@ description_zh = "纯 Lin 可靠 UDP 会话层：无状态 cookie 握手、包�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/bytes" = ">=0.2.0"
+"lin-community/bytes" = ">=0.3.0"
 "lin-community/hmac" = ">=0.1.3"

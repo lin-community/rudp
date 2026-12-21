@@ -4,10 +4,10 @@ version = 1
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
-requested = "version:>=0.2.0"
-rev = "c821245b59366056d984840ce1d52448b7f28873"
+requested = "version:>=0.3.0"
+rev = "be686091c998bb2ba51765083658f58f64361ee2"
 pkg = "lin-community/bytes"
-version = "0.2.0"
+version = "0.3.0"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

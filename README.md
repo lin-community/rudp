@@ -8,7 +8,7 @@ Pure-Lin reliable UDP session layer for real-time games, telemetry, and collabor
 lin add lin-community/rudp
 ```
 
-Requires Lin `>=0.19.2`. Runtime dependencies are `lin-community/bytes` and `lin-community/hmac` (registry only, no path dependencies).
+Requires Lin `>=0.19.2`. Runtime dependencies are `lin-community/bytes >=0.3.0` and `lin-community/hmac >=0.1.3` (registry only, no path dependencies).
 
 ## Quick Start
 
@@ -199,7 +199,6 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 - **Blocking + timeout socket model**: `std.net` is blocking; `Poll` waits at least 1 ms to drain after the first packet, and `UdpSocket.RecvFrom` cannot distinguish timeout from error (both return `Err("udp recvfrom failed")`; counted as `recvErrors`, upstream lin issue #30). Set read timeout is always at least 1 ms (`SetReadTimeoutMs(0)` would block forever).
 - **Datagram truncation**: `RecvFrom(maxDatagramBytes + 1)` is used so oversize datagrams are detected and counted as malformed when received with more bytes than `maxDatagramBytes`.
 - **Math/formatting note**: quantization does not use `core.math.Sqrt` (upstream #28); tests avoid `F64.ToString()` exponent formatting issues on Linux (upstream #27).
-- **Temporary varint shim**: until `bytes 0.3.0` is published, the package pins registry baseline `bytes >=0.2.0` and keeps `src/varint_shim.lin` internally with the V-1 varint API/behavior; it will be removed after `bytes 0.3.0` is available.
 
 ## Performance
 
