@@ -1,0 +1,350 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+fun HandshakeTestRequest(opts: RudpOptions, nonce: U64, version: U8, hash: U32) -> List[U8] {
+	let pkt = WirePacket.ConnectRequest{
+		protocolId: opts.protocolId
+		version: version
+		clientNonce: nonce
+		layoutHash: hash
+	}
+	match EncodePacket(pkt, opts.channels) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+}
+
+fun HandshakeTestResponse(opts: RudpOptions, secret: List[U8], host: String, port: I64, nonce: U64, issuedAt: U64) -> List[U8] {
+	let cookie = ComputeCookie(secret, host, port, nonce, issuedAt)
+	let pkt = WirePacket.ChallengeResponse{
+		protocolId: opts.protocolId
+		clientNonce: nonce
+		issuedAtMs: issuedAt
+		cookie: cookie
+	}
+	match EncodePacket(pkt, opts.channels) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+}
+
+@Test
+fun TestCookieDeterministicAndTamper(t: ^testing.Test) {
+	let secret = CoreTestSecret()
+	let host = "127.0.0.1"
+	let port = 5000
+	let nonce = 123456789 as U64
+	let issued = 987654321 as U64
+	let c1 = ComputeCookie(secret, host, port, nonce, issued)
+	let c2 = ComputeCookie(secret, host, port, nonce, issued)
+	t.Equal(c1.Len(), 16)
+	t.Assert(CookieEqual(c1, c2), "same inputs produce same cookie")
+	t.Assert(!CookieEqual(c1, ComputeCookie(secret, "127.0.0.2", port, nonce, issued)), "host change alters cookie")
+	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port + 1, nonce, issued)), "port change alters cookie")
+	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port, nonce + 1 as U64, issued)), "nonce change alters cookie")
+	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port, nonce, issued + 1 as U64)), "issuedAt change alters cookie")
+	let tampered: List[U8] = []
+	bytes.AppendList(tampered, c1)
+	tampered[0] = tampered[0] ^ 1 as U8
+	t.Assert(!CookieEqual(c1, tampered), "tampered cookie differs")
+	let short: List[U8] = [1 as U8]
+	t.Assert(!CookieEqual(c1, short), "length mismatch differs")
+}
+
+@Test
+fun TestHandshakeHappyPath(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let net = LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 0
+		minLatencyMs: 10
+		jitterMs: 0
+		seed: 3 as U64
+	}
+	let server = CoreTestMustServer(t, opts, 1 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 2 as U64)
+	var link = CoreTestNewLink(server, client, net)
+	link.client.Connect(0)
+	var ticks: I64 = 0
+	for ticks < 20 && !(link.client.State() == .Connected && link.server.ConnectionCount() == 1) {
+		link.Step(10)
+		ticks += 1
+	}
+	t.Assert(link.client.State() == .Connected, "client connected")
+	t.Equal(link.server.ConnectionCount(), 1)
+	t.Assert(link.client.ConnId() != 0 as U32, "client connId nonzero")
+	t.Assert(link.now <= 60, "handshake should complete within 3 RTT (RTT=20ms)")
+	match link.server.ConnStatsOf(link.client.ConnId()) {
+		.Some(_) => {}
+		.None => t.Fail("server should expose stats for connected id")
+	}
+	var connectedEvents: I64 = 0
+	var i: I64 = 0
+	for i < link.serverEvents.Len() {
+		if CoreTestEventConnected(link.serverEvents[i]) {
+			connectedEvents += 1
+		}
+		i += 1
+	}
+	t.Equal(connectedEvents, 1)
+}
+
+@Test
+fun TestHandshakeAmplification(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 5 as U64)
+	let req = HandshakeTestRequest(opts, 7 as U64, 1 as U8, opts.ChannelLayoutHash())
+	t.Equal(req.Len(), 128)
+	server.HandleDatagram("127.0.0.1", 4000, req, 0)
+	let out = server.TakeOutgoing()
+	t.Equal(out.Len(), 1)
+	t.Assert(out[0].data.Len() <= req.Len(), "server reply must not exceed request size")
+	t.Assert(out[0].data.Len() == 37, "expected challenge length 37")
+	// 100-byte fake REQUEST with valid protocol id/type must produce no reply.
+	let fake: List[U8] = []
+	var i: I64 = 0
+	for i < 100 {
+		fake.Push(0 as U8)
+		i += 1
+	}
+	fake[0] = 0x4C as U8
+	fake[1] = 0x49 as U8
+	fake[2] = 0x4E as U8
+	fake[3] = 0x31 as U8
+	fake[4] = 1 as U8
+	server.HandleDatagram("127.0.0.1", 4001, fake, 0)
+	t.Equal(server.TakeOutgoing().Len(), 0)
+}
+
+@Test
+fun TestHandshakeNoStateBeforeResponse(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 6 as U64)
+	let req = HandshakeTestRequest(opts, 9 as U64, 1 as U8, opts.ChannelLayoutHash())
+	var i: I64 = 0
+	for i < 1000 {
+		server.HandleDatagram("10.0.0.1", 1000 + i, req, i * 10)
+		_ = server.TakeOutgoing()
+		i += 1
+	}
+	t.Equal(server.ConnectionCount(), 0)
+}
+
+@Test
+fun TestHandshakeBadCookie(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let secret = CoreTestSecret()
+	let server = CoreTestMustServer(t, opts, 7 as U64)
+	let host = "127.0.0.1"
+	let port = 4100
+	let nonce = 77 as U64
+	let issued = 0 as U64
+	let cookie = ComputeCookie(secret, host, port, nonce, issued)
+	let tampered: List[U8] = []
+	bytes.AppendList(tampered, cookie)
+	tampered[0] = tampered[0] ^ 0x80 as U8
+	let pkt = WirePacket.ChallengeResponse{
+		protocolId: opts.protocolId
+		clientNonce: nonce
+		issuedAtMs: issued
+		cookie: tampered
+	}
+	let wire = match EncodePacket(pkt, opts.channels) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	server.HandleDatagram(host, port, wire, 10)
+	t.Equal(server.ConnectionCount(), 0)
+	t.Equal(server.TakeOutgoing().Len(), 0)
+	t.Equal(server.Stats().droppedBadCookie, 1)
+}
+
+@Test
+fun TestHandshakeStaleChallenge(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let secret = CoreTestSecret()
+	let server = CoreTestMustServer(t, opts, 8 as U64)
+	let host = "127.0.0.1"
+	let port = 4200
+	let nonce = 88 as U64
+	let wire = HandshakeTestResponse(opts, secret, host, port, nonce, 0 as U64)
+	server.HandleDatagram(host, port, wire, opts.challengeTtlMs + 1)
+	t.Equal(server.ConnectionCount(), 0)
+	t.Equal(server.TakeOutgoing().Len(), 0)
+	t.Equal(server.Stats().droppedStaleChallenge, 1)
+}
+
+@Test
+fun TestHandshakeReplayAfterClose(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 9 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 10 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "connected")
+	let connId = link.client.ConnId()
+	let nonce = link.client.clientNonce
+	let issued = link.client.issuedAtMs
+	let cookie: List[U8] = []
+	bytes.AppendList(cookie, link.client.cookie)
+	let replayPkt = WirePacket.ChallengeResponse{
+		protocolId: opts.protocolId
+		clientNonce: nonce
+		issuedAtMs: issued
+		cookie: cookie
+	}
+	let replayWire = match EncodePacket(replayPkt, opts.channels) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	link.server.Disconnect(connId, link.now)
+	_ = link.server.TakeOutgoing()
+	let staleBefore = link.server.Stats().droppedStaleChallenge
+	link.server.HandleDatagram(link.clientHost, link.clientPort, replayWire, link.now + 100)
+	t.Equal(link.server.ConnectionCount(), 0)
+	t.Equal(link.server.Stats().droppedStaleChallenge, staleBefore + 1)
+}
+
+@Test
+fun TestHandshakeIdempotentAccept(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let secret = CoreTestSecret()
+	let server = CoreTestMustServer(t, opts, 11 as U64)
+	let host = "127.0.0.1"
+	let port = 4300
+	let nonce = 555 as U64
+	let wire = HandshakeTestResponse(opts, secret, host, port, nonce, 0 as U64)
+	server.HandleDatagram(host, port, wire, 10)
+	t.Equal(server.ConnectionCount(), 1)
+	let out1 = server.TakeOutgoing()
+	t.Equal(out1.Len(), 1)
+	match DecodePacket(out1[0].data, opts.channels) {
+		.Ok(.ConnectAccept{ connId: cid; clientNonce: n }) => {
+			t.Assert(cid != 0 as U32, "connId nonzero")
+			t.Equal(n, nonce)
+		}
+		.Ok(_) => t.Fail("expected accept")
+		.Err(e) => t.Fail("decode accept failed: " + e.ToString())
+	}
+	let events1 = server.TakeEvents()
+	var connected1 = 0
+	var e: I64 = 0
+	for e < events1.Len() {
+		if CoreTestEventConnected(events1[e]) {
+			connected1 += 1
+		}
+		e += 1
+	}
+	t.Equal(connected1, 1)
+	// Replay the same valid response: accept is re-sent, no duplicate Connected event.
+	server.HandleDatagram(host, port, wire, 20)
+	t.Equal(server.ConnectionCount(), 1)
+	t.Equal(server.TakeOutgoing().Len(), 1)
+	let events2 = server.TakeEvents()
+	var connected2 = 0
+	e = 0
+	for e < events2.Len() {
+		if CoreTestEventConnected(events2[e]) {
+			connected2 += 1
+		}
+		e += 1
+	}
+	t.Equal(connected2, 0)
+}
+
+@Test
+fun TestHandshakeServerFull(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	opts.maxConnections = 1
+	let secret = CoreTestSecret()
+	let server = CoreTestMustServer(t, opts, 12 as U64)
+	let wire1 = HandshakeTestResponse(opts, secret, "127.0.0.1", 4401, 101 as U64, 0 as U64)
+	let wire2 = HandshakeTestResponse(opts, secret, "127.0.0.1", 4402, 202 as U64, 0 as U64)
+	server.HandleDatagram("127.0.0.1", 4401, wire1, 10)
+	t.Equal(server.ConnectionCount(), 1)
+	_ = server.TakeOutgoing()
+	server.HandleDatagram("127.0.0.1", 4402, wire2, 10)
+	t.Equal(server.ConnectionCount(), 1)
+	let out = server.TakeOutgoing()
+	t.Equal(out.Len(), 1)
+	t.Equal(out[0].port, 4402)
+	match DecodePacket(out[0].data, opts.channels) {
+		.Ok(.ConnectDeny{ clientNonce: n; reason: r }) => {
+			t.Equal(n, 202 as U64)
+			t.Equal(r, 1 as U8)
+		}
+		.Ok(_) => t.Fail("expected ConnectDeny")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestHandshakeVersionAndChannelMismatch(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 13 as U64)
+	let badVersion = HandshakeTestRequest(opts, 1 as U64, 2 as U8, opts.ChannelLayoutHash())
+	server.HandleDatagram("127.0.0.1", 4501, badVersion, 0)
+	let out1 = server.TakeOutgoing()
+	t.Equal(out1.Len(), 1)
+	match DecodePacket(out1[0].data, opts.channels) {
+		.Ok(.ConnectDeny{ clientNonce: n; reason: r }) => {
+			t.Equal(n, 1 as U64)
+			t.Equal(r, 2 as U8)
+		}
+		.Ok(_) => t.Fail("expected version deny")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let badHash = HandshakeTestRequest(opts, 2 as U64, 1 as U8, 0xDEADBEEF as U32)
+	server.HandleDatagram("127.0.0.1", 4502, badHash, 0)
+	let out2 = server.TakeOutgoing()
+	t.Equal(out2.Len(), 1)
+	match DecodePacket(out2[0].data, opts.channels) {
+		.Ok(.ConnectDeny{ clientNonce: n; reason: r }) => {
+			t.Equal(n, 2 as U64)
+			t.Equal(r, 3 as U8)
+		}
+		.Ok(_) => t.Fail("expected channel deny")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestConnectTimeout(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let net = LinkSimOptions{
+		lossPercent: 100
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 1 as U64
+	}
+	let server = CoreTestMustServer(t, opts, 14 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 15 as U64)
+	var link = CoreTestNewLink(server, client, net)
+	link.client.Connect(0)
+	var ticks: I64 = 0
+	var sawTimeout = false
+	for ticks < 700 && !sawTimeout {
+		link.Step(10)
+		var e: I64 = 0
+		for e < link.clientEvents.Len() {
+			if CoreTestEventIsConnectTimeout(link.clientEvents[e]) {
+				sawTimeout = true
+			}
+			e += 1
+		}
+		ticks += 1
+	}
+	t.Assert(sawTimeout, "client should emit ConnectTimeout")
+	t.Assert(link.client.State() == .Disconnected, "client state Disconnected")
+	t.Equal(link.now, 5000)
+	t.Equal(link.server.ConnectionCount(), 0)
+}

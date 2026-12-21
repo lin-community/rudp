@@ -1,0 +1,306 @@
+//! Sans-IO client core: handshake retries/timeout, peer ownership, and event queues.
+
+import bytes
+import std.rand
+
+/// Lifecycle state of a `ClientCore` / `RudpClient`.
+pub enum ClientState {
+	Idle
+	SendingRequest
+	SendingResponse
+	Connected
+	Disconnected
+}
+
+/// Single-owner Sans-IO client state machine.
+pub struct ClientCore {
+	opts: RudpOptions
+	serverHost: String
+	serverPort: I64
+	rng: rand.Rng
+	state: ClientState
+	clientNonce: U64
+	connectStartMs: I64
+	lastHandshakeSendMs: I64
+	issuedAtMs: U64
+	cookie: List[U8]
+	peer: ?^Peer
+	connId: U32
+	outgoing: List[Datagram]
+	events: List[RudpEvent]
+}
+
+def ClientCore {
+	/// Creates a client core targeting `serverHost:serverPort`; `opts` must validate.
+	pub fun New(opts: RudpOptions, serverHost: String, serverPort: I64, seed: U64) -> ClientCore ! RudpError {
+		try opts.Validate()
+		let cookie: List[U8] = []
+		let outgoing: List[Datagram] = []
+		let events: List[RudpEvent] = []
+		.Ok(ClientCore{
+			opts: opts
+			serverHost: serverHost
+			serverPort: serverPort
+			rng: rand.Rng.Seed(seed)
+			state: ClientState.Idle
+			clientNonce: 0 as U64
+			connectStartMs: 0
+			lastHandshakeSendMs: 0
+			issuedAtMs: 0 as U64
+			cookie: cookie
+			peer: .None
+			connId: 0 as U32
+			outgoing: outgoing
+			events: events
+		})
+	}
+
+	fun SendConnectRequest(var self) {
+		let pkt = WirePacket.ConnectRequest{
+			protocolId: self.opts.protocolId
+			version: 1 as U8
+			clientNonce: self.clientNonce
+			layoutHash: self.opts.ChannelLayoutHash()
+		}
+		match EncodePacket(pkt, self.opts.channels) {
+			.Ok(wire) => self.outgoing.Push(Datagram{ host: self.serverHost; port: self.serverPort; data: wire })
+			.Err(_) => {}
+		}
+	}
+
+	fun SendChallengeResponse(var self) {
+		let pkt = WirePacket.ChallengeResponse{
+			protocolId: self.opts.protocolId
+			clientNonce: self.clientNonce
+			issuedAtMs: self.issuedAtMs
+			cookie: self.cookie
+		}
+		match EncodePacket(pkt, self.opts.channels) {
+			.Ok(wire) => self.outgoing.Push(Datagram{ host: self.serverHost; port: self.serverPort; data: wire })
+			.Err(_) => {}
+		}
+	}
+
+	/// Starts the handshake from `Idle`; calls in any other state have no effect.
+	pub fun Connect(var self, nowMs: I64) {
+		if self.state != .Idle { return }
+		self.clientNonce = self.rng.NextU64()
+		self.connectStartMs = nowMs
+		self.lastHandshakeSendMs = nowMs
+		self.state = .SendingRequest
+		self.SendConnectRequest()
+	}
+
+	/// Handles one received datagram; datagrams from addresses other than the server are ignored.
+	pub fun HandleDatagram(var self, host: String, port: I64, data: List[U8], nowMs: I64) {
+		if host != self.serverHost || port != self.serverPort { return }
+		let pid = match PeekProtocolId(data) {
+			.Some(v) => v
+			.None => return
+		}
+		if pid != self.opts.protocolId { return }
+		let pkt = match DecodePacket(data, self.opts.channels) {
+			.Ok(p) => p
+			.Err(_) => return
+		}
+		match self.state {
+			.Idle => {}
+			.Disconnected => {}
+			.SendingRequest => {
+				match pkt {
+					.Challenge{ protocolId: p; clientNonce: nonce; issuedAtMs: issued; cookie } => {
+						_ = p
+						if nonce != self.clientNonce { return }
+						self.issuedAtMs = issued
+						let copied: List[U8] = []
+						bytes.AppendList(copied, cookie)
+						self.cookie = copied
+						self.state = .SendingResponse
+						self.SendChallengeResponse()
+						self.lastHandshakeSendMs = nowMs
+					}
+					.ConnectDeny{ clientNonce: nonce; reason } => {
+						if nonce != self.clientNonce { return }
+						let dr = match DenyReasonFromByte(reason) {
+							.Some(r) => r
+							.None => DenyReason.Refused
+						}
+						self.state = .Disconnected
+						self.events.Push(RudpEvent.Disconnected(0 as U32, DisconnectReason.Denied(dr)))
+					}
+					_ => {}
+				}
+			}
+			.SendingResponse => {
+				match pkt {
+					.ConnectAccept{ clientNonce: nonce; connId: cid; maxDatagramBytes: maxBytes } => {
+						_ = maxBytes
+						if nonce != self.clientNonce { return }
+						let peerPtr = box Peer.New(self.opts, cid, self.serverHost, self.serverPort, nowMs)
+						self.peer = .Some(peerPtr)
+						self.connId = cid
+						self.state = .Connected
+						self.events.Push(RudpEvent.Connected(cid))
+					}
+					.ConnectDeny{ clientNonce: nonce; reason } => {
+						if nonce != self.clientNonce { return }
+						let dr = match DenyReasonFromByte(reason) {
+							.Some(r) => r
+							.None => DenyReason.Refused
+						}
+						self.state = .Disconnected
+						self.events.Push(RudpEvent.Disconnected(0 as U32, DisconnectReason.Denied(dr)))
+					}
+					_ => {}
+				}
+			}
+			.Connected => {
+				match self.peer {
+					.Some(peerPtr) => {
+						match pkt {
+							.Payload{ header: h; records: r } => {
+								_ = r
+								if h.connId != self.connId { return }
+								let delivered = peerPtr.OnPacket(pkt, nowMs)
+								var i: I64 = 0
+								for i < delivered.Len() {
+									self.events.Push(RudpEvent.Message(self.connId, delivered[i].0, delivered[i].1))
+									i += 1
+								}
+							}
+							.KeepAlive{ header: h } => {
+								if h.connId != self.connId { return }
+								let delivered = peerPtr.OnPacket(pkt, nowMs)
+								var i: I64 = 0
+								for i < delivered.Len() {
+									self.events.Push(RudpEvent.Message(self.connId, delivered[i].0, delivered[i].1))
+									i += 1
+								}
+							}
+							.Disconnect{ header: h; reason } => {
+								if h.connId != self.connId { return }
+								let cid = self.connId
+								self.state = .Disconnected
+								self.events.Push(RudpEvent.Disconnected(cid, DisconnectReason.RemoteClose(reason)))
+							}
+							_ => {}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+	}
+
+	/// Advances handshake retries/timeouts and builds outgoing peer packets.
+	pub fun Update(var self, nowMs: I64) {
+		match self.state {
+			.Idle => {}
+			.Disconnected => {}
+			.SendingRequest => {
+				if nowMs - self.connectStartMs >= self.opts.connectTimeoutMs {
+					self.state = .Disconnected
+					self.events.Push(RudpEvent.Disconnected(0 as U32, DisconnectReason.ConnectTimeout))
+				} else if nowMs - self.lastHandshakeSendMs >= self.opts.connectRetryMs {
+					self.SendConnectRequest()
+					self.lastHandshakeSendMs = nowMs
+				}
+			}
+			.SendingResponse => {
+				if nowMs - self.connectStartMs >= self.opts.connectTimeoutMs {
+					self.state = .Disconnected
+					self.events.Push(RudpEvent.Disconnected(0 as U32, DisconnectReason.ConnectTimeout))
+				} else if nowMs - self.lastHandshakeSendMs >= self.opts.connectRetryMs {
+					self.SendChallengeResponse()
+					self.lastHandshakeSendMs = nowMs
+				}
+			}
+			.Connected => {
+				match self.peer {
+					.Some(peerPtr) => {
+						if peerPtr.IsTimedOut(nowMs) {
+							let cid = self.connId
+							self.state = .Disconnected
+							self.events.Push(RudpEvent.Disconnected(cid, DisconnectReason.Timeout))
+						} else {
+							let pkts = peerPtr.BuildOutgoing(nowMs)
+							var i: I64 = 0
+							for i < pkts.Len() {
+								self.outgoing.Push(Datagram{ host: self.serverHost; port: self.serverPort; data: pkts[i] })
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+	}
+
+	/// Queues an application message; requires state `Connected`.
+	pub fun Send(var self, channel: I64, data: List[U8]) -> Unit ! RudpError {
+		if self.state != .Connected {
+			return .Err(RudpError.New(.NotConnected, "client is not connected"))
+		}
+		match self.peer {
+			.Some(peerPtr) => peerPtr.QueueSend(channel, data)
+			.None => .Err(RudpError.New(.NotConnected, "client is not connected"))
+		}
+	}
+
+	/// Sends a `DISCONNECT` (reason 1) if connected and marks the client disconnected.
+	pub fun Disconnect(var self, nowMs: I64) {
+		_ = nowMs
+		if self.state == .Disconnected { return }
+		match self.peer {
+			.Some(peerPtr) => {
+				if self.state == .Connected {
+					let wire = peerPtr.BuildDisconnect(1 as U8)
+					self.outgoing.Push(Datagram{ host: self.serverHost; port: self.serverPort; data: wire })
+					let cid = self.connId
+					self.state = .Disconnected
+					self.events.Push(RudpEvent.Disconnected(cid, DisconnectReason.LocalClose))
+					return
+				}
+			}
+			.None => {}
+		}
+		self.state = .Disconnected
+	}
+
+	/// Returns the current client lifecycle state.
+	pub fun State(self) -> ClientState {
+		self.state
+	}
+
+	/// Returns the negotiated connection id while connected, or `0` otherwise.
+	pub fun ConnId(self) -> U32 {
+		if self.state == .Connected { return self.connId }
+		0 as U32
+	}
+
+	/// Drains queued outgoing datagrams.
+	pub fun TakeOutgoing(var self) -> List[Datagram] {
+		let out = self.outgoing
+		let empty: List[Datagram] = []
+		self.outgoing = empty
+		out
+	}
+
+	/// Drains queued events.
+	pub fun TakeEvents(var self) -> List[RudpEvent] {
+		let out = self.events
+		let empty: List[RudpEvent] = []
+		self.events = empty
+		out
+	}
+
+	/// Returns connection statistics while connected, or `.None` otherwise.
+	pub fun Stats(self) -> ?ConnStats {
+		if self.state != .Connected { return .None }
+		match self.peer {
+			.Some(peerPtr) => .Some(peerPtr.Stats())
+			.None => .None
+		}
+	}
+}

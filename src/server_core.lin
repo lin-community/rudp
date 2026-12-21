@@ -1,0 +1,454 @@
+//! Sans-IO server core: stateless cookie handshake, peer registry, and outgoing/event queues.
+
+import bytes
+import std.rand
+
+/// Server-wide counters and connection count.
+pub struct ServerStats {
+	pub connections: I64
+	pub droppedMalformed: I64
+	pub droppedWrongProtocol: I64
+	pub droppedUnknownConn: I64
+	pub droppedHandshakeRateLimited: I64
+	pub droppedBadCookie: I64
+	pub droppedStaleChallenge: I64
+	pub recvErrors: I64
+	pub sendErrors: I64
+}
+
+/// Events emitted by `ServerCore` and `ClientCore`.
+pub enum RudpEvent {
+	Connected(U32)
+	Message(U32, I64, List[U8])
+	Disconnected(U32, DisconnectReason)
+}
+
+fun ServerCoreZeroStats() -> ServerStats {
+	ServerStats{
+		connections: 0
+		droppedMalformed: 0
+		droppedWrongProtocol: 0
+		droppedUnknownConn: 0
+		droppedHandshakeRateLimited: 0
+		droppedBadCookie: 0
+		droppedStaleChallenge: 0
+		recvErrors: 0
+		sendErrors: 0
+	}
+}
+
+/// Single-owner Sans-IO server state machine.
+pub struct ServerCore {
+	opts: RudpOptions
+	secret: List[U8]
+	rng: rand.Rng
+	peers: Map[U32, ^Peer]
+	addrToConn: Map[String, U32]
+	recentlyClosed: Map[String, struct(U64, I64)]
+	handshakeBucket: TokenBucket
+	outgoing: List[Datagram]
+	events: List[RudpEvent]
+	stats: ServerStats
+}
+
+def ServerCore {
+	/// Creates a server core; `secret` must be exactly 32 bytes and `opts` must validate.
+	pub fun New(opts: RudpOptions, secret: List[U8], seed: U64) -> ServerCore ! RudpError {
+		try opts.Validate()
+		if secret.Len() != 32 {
+			return .Err(RudpError.New(.InvalidConfig, "secret must be 32 bytes"))
+		}
+		let peers: Map[U32, ^Peer] = [:]
+		let addrToConn: Map[String, U32] = [:]
+		let recentlyClosed: Map[String, struct(U64, I64)] = [:]
+		let outgoing: List[Datagram] = []
+		let events: List[RudpEvent] = []
+		.Ok(ServerCore{
+			opts: opts
+			secret: bytes.CloneBytes(secret)
+			rng: rand.Rng.Seed(seed)
+			peers: peers
+			addrToConn: addrToConn
+			recentlyClosed: recentlyClosed
+			handshakeBucket: TokenBucket.New(opts.handshakePerSec, opts.handshakeBurst, 0)
+			outgoing: outgoing
+			events: events
+			stats: ServerCoreZeroStats()
+		})
+	}
+
+	fun AddrKey(host: String, port: I64) -> String {
+		host + ":" + I64ToString(port)
+	}
+
+	fun PushPacket(var self, host: String, port: I64, wire: List[U8]) {
+		self.outgoing.Push(Datagram{ host: host; port: port; data: wire })
+	}
+
+	fun SendDeny(var self, host: String, port: I64, nonce: U64, reasonKind: DenyReason) {
+		let pkt = WirePacket.ConnectDeny{
+			protocolId: self.opts.protocolId
+			clientNonce: nonce
+			reason: reasonKind.ToByte()
+		}
+		match EncodePacket(pkt, self.opts.channels) {
+			.Ok(wire) => self.PushPacket(host, port, wire)
+			.Err(_) => {}
+		}
+	}
+
+	fun SendAccept(var self, host: String, port: I64, nonce: U64, connId: U32) {
+		let pkt = WirePacket.ConnectAccept{
+			protocolId: self.opts.protocolId
+			clientNonce: nonce
+			connId: connId
+			maxDatagramBytes: self.opts.maxDatagramBytes as U16
+		}
+		match EncodePacket(pkt, self.opts.channels) {
+			.Ok(wire) => self.PushPacket(host, port, wire)
+			.Err(_) => {}
+		}
+	}
+
+	fun AllocConnId(var self) -> U32 {
+		for {
+			let raw = self.rng.NextU64()
+			let cid = (raw & 0xFFFFFFFF as U64) as U32
+			if cid != 0 as U32 && !self.peers.Has(cid) { return cid }
+		}
+		0 as U32
+	}
+
+	/// Handles one received datagram from `host:port` at simulated time `nowMs`.
+	pub fun HandleDatagram(var self, host: String, port: I64, data: List[U8], nowMs: I64) {
+		let pid = match PeekProtocolId(data) {
+			.Some(v) => v
+			.None => {
+				self.stats.droppedWrongProtocol += 1
+				return
+			}
+		}
+		if pid != self.opts.protocolId {
+			self.stats.droppedWrongProtocol += 1
+			return
+		}
+		if data.Len() > self.opts.maxDatagramBytes {
+			self.stats.droppedMalformed += 1
+			return
+		}
+		let pkt = match DecodePacket(data, self.opts.channels) {
+			.Ok(p) => p
+			.Err(_) => {
+				self.stats.droppedMalformed += 1
+				return
+			}
+		}
+		let addrKey = ServerCore.AddrKey(host, port)
+		match pkt {
+			.ConnectRequest{ protocolId: p; version; clientNonce: nonce; layoutHash: hash } => {
+				_ = p
+				if !self.handshakeBucket.TryTake(nowMs) {
+					self.stats.droppedHandshakeRateLimited += 1
+					return
+				}
+				if version != 1 as U8 {
+					self.SendDeny(host, port, nonce, .VersionMismatch)
+					return
+				}
+				if hash != self.opts.ChannelLayoutHash() {
+					self.SendDeny(host, port, nonce, .ChannelMismatch)
+					return
+				}
+				let issued = if nowMs > 0 { nowMs as U64 } else { 0 as U64 }
+				let cookie = ComputeCookie(self.secret, host, port, nonce, issued)
+				let chPkt = WirePacket.Challenge{
+					protocolId: self.opts.protocolId
+					clientNonce: nonce
+					issuedAtMs: issued
+					cookie: cookie
+				}
+				match EncodePacket(chPkt, self.opts.channels) {
+					.Ok(wire) => self.PushPacket(host, port, wire)
+					.Err(_) => {}
+				}
+			}
+			.ChallengeResponse{ protocolId: p; clientNonce: nonce; issuedAtMs: issuedAt; cookie } => {
+				_ = p
+				if !self.handshakeBucket.TryTake(nowMs) {
+					self.stats.droppedHandshakeRateLimited += 1
+					return
+				}
+				let expected = ComputeCookie(self.secret, host, port, nonce, issuedAt)
+				if !CookieEqual(cookie, expected) {
+					self.stats.droppedBadCookie += 1
+					return
+				}
+				var age: I64 = -1
+				if issuedAt <= nowMs as U64 {
+					age = nowMs - issuedAt as I64
+				}
+				if age < 0 || age > self.opts.challengeTtlMs {
+					self.stats.droppedStaleChallenge += 1
+					return
+				}
+				if let .Some(rc) = self.recentlyClosed.Get(addrKey) {
+					if rc.0 == nonce && nowMs < rc.1 {
+						self.stats.droppedStaleChallenge += 1
+						return
+					}
+				}
+				if let .Some(existingId) = self.addrToConn.Get(addrKey) {
+					if let .Some(existingPeer) = self.peers.Get(existingId) {
+						if existingPeer.clientNonce == nonce {
+							self.SendAccept(host, port, nonce, existingId)
+						}
+					}
+					return
+				}
+				if self.peers.Len() >= self.opts.maxConnections {
+					self.SendDeny(host, port, nonce, .ServerFull)
+					return
+				}
+				let connId = self.AllocConnId()
+				let peerPtr = box Peer.New(self.opts, connId, host, port, nowMs)
+				peerPtr.clientNonce = nonce
+				self.peers.Set(connId, peerPtr)
+				self.addrToConn.Set(addrKey, connId)
+				self.SendAccept(host, port, nonce, connId)
+				self.events.Push(RudpEvent.Connected(connId))
+			}
+			.Payload{ header: h; records: r } => {
+				_ = r
+				let mapped = match self.addrToConn.Get(addrKey) {
+					.Some(id) => id
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if h.connId != mapped {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				let peerPtr = match self.peers.Get(mapped) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				let delivered = peerPtr.OnPacket(pkt, nowMs)
+				var i: I64 = 0
+				for i < delivered.Len() {
+					self.events.Push(RudpEvent.Message(mapped, delivered[i].0, delivered[i].1))
+					i += 1
+				}
+			}
+			.KeepAlive{ header: h } => {
+				let mapped = match self.addrToConn.Get(addrKey) {
+					.Some(id) => id
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if h.connId != mapped {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				let peerPtr = match self.peers.Get(mapped) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				let delivered = peerPtr.OnPacket(pkt, nowMs)
+				var i: I64 = 0
+				for i < delivered.Len() {
+					self.events.Push(RudpEvent.Message(mapped, delivered[i].0, delivered[i].1))
+					i += 1
+				}
+			}
+			.Disconnect{ header: h; reason } => {
+				let mapped = match self.addrToConn.Get(addrKey) {
+					.Some(id) => id
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if h.connId != mapped {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				let peerPtr = match self.peers.Get(mapped) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				let nonce = peerPtr.clientNonce
+				_ = self.peers.Delete(mapped)
+				_ = self.addrToConn.Delete(addrKey)
+				self.recentlyClosed.Set(addrKey, .(nonce, nowMs + self.opts.challengeTtlMs))
+				self.events.Push(RudpEvent.Disconnected(mapped, DisconnectReason.RemoteClose(reason)))
+			}
+			_ => {
+				self.stats.droppedMalformed += 1
+			}
+		}
+	}
+
+	/// Advances timers and builds outgoing packets for all live peers.
+	pub fun Update(var self, nowMs: I64) {
+		let ids = self.peers.Keys()
+		var i: I64 = 0
+		for i < ids.Len() {
+			let id = ids[i]
+			match self.peers.Get(id) {
+				.Some(peer) => {
+					if peer.IsTimedOut(nowMs) {
+						let addrKey = ServerCore.AddrKey(peer.host, peer.port)
+						_ = self.peers.Delete(id)
+						_ = self.addrToConn.Delete(addrKey)
+						self.events.Push(RudpEvent.Disconnected(id, DisconnectReason.Timeout))
+					} else {
+						let pkts = peer.BuildOutgoing(nowMs)
+						var p: I64 = 0
+						for p < pkts.Len() {
+							self.PushPacket(peer.host, peer.port, pkts[p])
+							p += 1
+						}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		let closedKeys = self.recentlyClosed.Keys()
+		var k: I64 = 0
+		for k < closedKeys.Len() {
+			let key = closedKeys[k]
+			if let .Some(rc) = self.recentlyClosed.Get(key) {
+				if nowMs >= rc.1 {
+					_ = self.recentlyClosed.Delete(key)
+				}
+			}
+			k += 1
+		}
+	}
+
+	/// Queues an application message on a connection, or returns `NotConnected` if unknown.
+	pub fun Send(var self, connId: U32, channel: I64, data: List[U8]) -> Unit ! RudpError {
+		match self.peers.Get(connId) {
+			.Some(peer) => peer.QueueSend(channel, data)
+			.None => .Err(RudpError.New(.NotConnected, "unknown connection " + I64ToString(connId as I64)))
+		}
+	}
+
+	/// Sends three `DISCONNECT` packets and removes a connection; unknown ids are ignored.
+	pub fun Disconnect(var self, connId: U32, nowMs: I64) {
+		match self.peers.Get(connId) {
+			.Some(peer) => {
+				let wire = peer.BuildDisconnect(1 as U8)
+				let host = peer.host
+				let port = peer.port
+				let nonce = peer.clientNonce
+				let addrKey = ServerCore.AddrKey(host, port)
+				var i: I64 = 0
+				for i < 3 {
+					self.PushPacket(host, port, bytes.CloneBytes(wire))
+					i += 1
+				}
+				_ = self.peers.Delete(connId)
+				_ = self.addrToConn.Delete(addrKey)
+				self.recentlyClosed.Set(addrKey, .(nonce, nowMs + self.opts.challengeTtlMs))
+				self.events.Push(RudpEvent.Disconnected(connId, DisconnectReason.LocalClose))
+			}
+			.None => {}
+		}
+	}
+
+	/// Disconnects every live connection with the given reason and wire reason byte.
+	pub fun DisconnectAll(var self, reason: DisconnectReason, nowMs: I64) {
+		let ids = self.peers.Keys()
+		let reasonByte: U8 = match reason {
+			.ServerShutdown => 2 as U8
+			_ => 1 as U8
+		}
+		var i: I64 = 0
+		for i < ids.Len() {
+			let id = ids[i]
+			match self.peers.Get(id) {
+				.Some(peer) => {
+					let wire = peer.BuildDisconnect(reasonByte)
+					let host = peer.host
+					let port = peer.port
+					let nonce = peer.clientNonce
+					let addrKey = ServerCore.AddrKey(host, port)
+					var k: I64 = 0
+					for k < 3 {
+						self.PushPacket(host, port, bytes.CloneBytes(wire))
+						k += 1
+					}
+					_ = self.peers.Delete(id)
+					_ = self.addrToConn.Delete(addrKey)
+					self.recentlyClosed.Set(addrKey, .(nonce, nowMs + self.opts.challengeTtlMs))
+					self.events.Push(RudpEvent.Disconnected(id, reason))
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	}
+
+	/// Drains queued outgoing datagrams.
+	pub fun TakeOutgoing(var self) -> List[Datagram] {
+		let out = self.outgoing
+		let empty: List[Datagram] = []
+		self.outgoing = empty
+		out
+	}
+
+	/// Drains queued events.
+	pub fun TakeEvents(var self) -> List[RudpEvent] {
+		let out = self.events
+		let empty: List[RudpEvent] = []
+		self.events = empty
+		out
+	}
+
+	/// Returns the number of live connections.
+	pub fun ConnectionCount(self) -> I64 {
+		self.peers.Len()
+	}
+
+	/// Returns a snapshot of statistics for `connId`, or `.None` if unknown.
+	pub fun ConnStatsOf(self, connId: U32) -> ?ConnStats {
+		match self.peers.Get(connId) {
+			.Some(peer) => .Some(peer.Stats())
+			.None => .None
+		}
+	}
+
+	/// Returns server-wide statistics including the current live connection count.
+	pub fun Stats(self) -> ServerStats {
+		var st = self.stats
+		st.connections = self.peers.Len()
+		st
+	}
+
+	fun NoteMalformed(var self) {
+		self.stats.droppedMalformed += 1
+	}
+
+	fun NoteRecvError(var self) {
+		self.stats.recvErrors += 1
+	}
+
+	fun NoteSendError(var self) {
+		self.stats.sendErrors += 1
+	}
+}

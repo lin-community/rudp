@@ -1,0 +1,575 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+fun CoreTestSecret() -> List[U8] {
+	let s: List[U8] = []
+	var i: I64 = 0
+	for i < 32 {
+		s.Push((i + 1) as U8)
+		i += 1
+	}
+	s
+}
+
+fun CoreTestNoLossNet() -> LinkSimOptions {
+	LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 1 as U64
+	}
+}
+
+fun CoreTestMustServer(t: ^testing.Test, opts: RudpOptions, seed: U64) -> ^ServerCore {
+	match ServerCore.New(opts, CoreTestSecret(), seed) {
+		.Ok(v) => box v
+		.Err(e) => {
+			t.Fail("ServerCore.New failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun CoreTestMustClient(t: ^testing.Test, opts: RudpOptions, host: String, port: I64, seed: U64) -> ^ClientCore {
+	match ClientCore.New(opts, host, port, seed) {
+		.Ok(v) => box v
+		.Err(e) => {
+			t.Fail("ClientCore.New failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+struct CoreTestLink {
+	server: ^ServerCore
+	client: ^ClientCore
+	up: LinkSim
+	down: LinkSim
+	now: I64
+	serverHost: String
+	serverPort: I64
+	clientHost: String
+	clientPort: I64
+	serverEvents: List[RudpEvent]
+	clientEvents: List[RudpEvent]
+}
+
+fun CoreTestNewLink(server: ^ServerCore, client: ^ClientCore, net: LinkSimOptions) -> CoreTestLink {
+	let se: List[RudpEvent] = []
+	let ce: List[RudpEvent] = []
+	CoreTestLink{
+		server: server
+		client: client
+		up: LinkSim.New(net)
+		down: LinkSim.New(net)
+		now: 0
+		serverHost: "127.0.0.1"
+		serverPort: 9000
+		clientHost: "127.0.0.1"
+		clientPort: 5000
+		serverEvents: se
+		clientEvents: ce
+	}
+}
+
+def CoreTestLink {
+	fun AppendEvents(dst: List[RudpEvent], src: List[RudpEvent]) {
+		var i: I64 = 0
+		for i < src.Len() {
+			dst.Push(src[i])
+			i += 1
+		}
+	}
+
+	fun Step(var self, deltaMs: I64) {
+		self.now += deltaMs
+		self.server.Update(self.now)
+		self.client.Update(self.now)
+		let outC = self.client.TakeOutgoing()
+		var i: I64 = 0
+		for i < outC.Len() {
+			self.up.Push(outC[i], self.now)
+			i += 1
+		}
+		let outS = self.server.TakeOutgoing()
+		var j: I64 = 0
+		for j < outS.Len() {
+			self.down.Push(outS[j], self.now)
+			j += 1
+		}
+		let dueUp = self.up.TakeDue(self.now)
+		var u: I64 = 0
+		for u < dueUp.Len() {
+			self.server.HandleDatagram(self.clientHost, self.clientPort, dueUp[u].data, self.now)
+			u += 1
+		}
+		let dueDown = self.down.TakeDue(self.now)
+		var d: I64 = 0
+		for d < dueDown.Len() {
+			self.client.HandleDatagram(self.serverHost, self.serverPort, dueDown[d].data, self.now)
+			d += 1
+		}
+		let oc2 = self.client.TakeOutgoing()
+		var k: I64 = 0
+		for k < oc2.Len() {
+			self.up.Push(oc2[k], self.now)
+			k += 1
+		}
+		let os2 = self.server.TakeOutgoing()
+		var m: I64 = 0
+		for m < os2.Len() {
+			self.down.Push(os2[m], self.now)
+			m += 1
+		}
+		CoreTestLink.AppendEvents(self.serverEvents, self.server.TakeEvents())
+		CoreTestLink.AppendEvents(self.clientEvents, self.client.TakeEvents())
+	}
+
+	fun Connect(var self) {
+		self.client.Connect(self.now)
+		var i: I64 = 0
+		for i < 200 {
+			if self.client.State() == .Connected && self.server.ConnectionCount() == 1 {
+				return
+			}
+			self.Step(10)
+			i += 1
+		}
+	}
+
+	fun IsServerConnectedEvent(ev: RudpEvent) -> Bool {
+		match ev {
+			.Connected(_) => true
+			_ => false
+		}
+	}
+}
+
+fun CoreTestEventConnected(ev: RudpEvent) -> Bool {
+	match ev {
+		.Connected(_) => true
+		_ => false
+	}
+}
+
+fun CoreTestEventMessage(ev: RudpEvent) -> Bool {
+	match ev {
+		.Message(_, _, _) => true
+		_ => false
+	}
+}
+
+fun CoreTestEventIsRemoteClose(ev: RudpEvent, connId: U32, reason: U8) -> Bool {
+	match ev {
+		.Disconnected(id, r) => {
+			if id != connId { return false }
+			match r {
+				.RemoteClose(b) => b == reason
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun CoreTestEventIsTimeout(ev: RudpEvent, connId: U32) -> Bool {
+	match ev {
+		.Disconnected(id, r) => {
+			if id != connId { return false }
+			match r {
+				.Timeout => true
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun CoreTestEventIsConnectTimeout(ev: RudpEvent) -> Bool {
+	match ev {
+		.Disconnected(id, r) => {
+			_ = id
+			match r {
+				.ConnectTimeout => true
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun CoreTestEventIsLocalClose(ev: RudpEvent, connId: U32) -> Bool {
+	match ev {
+		.Disconnected(id, r) => {
+			if id != connId { return false }
+			match r {
+				.LocalClose => true
+				_ => false
+			}
+		}
+		_ => false
+	}
+}
+
+fun CoreTestEventIsDenied(ev: RudpEvent, want: DenyReason) -> Bool {
+	let success = false
+	match ev {
+		.Disconnected(id, r) => {
+			_ = id
+			match r {
+				.Denied(d) => return d == want
+				_ => {}
+			}
+		}
+		_ => {}
+	}
+	success
+}
+
+fun CoreTestEventMessageData(ev: RudpEvent) -> ?List[U8] {
+	match ev {
+		.Message(_, _, data) => .Some(data)
+		_ => .None
+	}
+}
+
+fun CoreTestEventMessageChannel(ev: RudpEvent) -> I64 {
+	match ev {
+		.Message(_, ch, _) => ch
+		_ => -1
+	}
+}
+
+@Test
+fun TestReliableUnderLoss(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let net = LinkSimOptions{
+		lossPercent: 20
+		duplicatePercent: 10
+		minLatencyMs: 30
+		jitterMs: 40
+		seed: 777 as U64
+	}
+	let server = CoreTestMustServer(t, opts, 1 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 2 as U64)
+	var link = CoreTestNewLink(server, client, net)
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "client should connect under loss")
+	var i: I64 = 0
+	for i < 1000 {
+		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		match link.client.Send(0, d) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("send failed: " + e.ToString())
+		}
+		i += 1
+	}
+	let startCount = link.serverEvents.Len()
+	var ticks: I64 = 0
+	for ticks < 6000 && link.serverEvents.Len() - startCount < 1000 {
+		link.Step(10)
+		ticks += 1
+	}
+	// Collect all server Message events on channel 0.
+	var got: List[I64] = []
+	var e: I64 = 0
+	for e < link.serverEvents.Len() {
+		match link.serverEvents[e] {
+			.Message(_, ch, data) => {
+				if ch == 0 && data.Len() == 2 {
+					let v = data[0] as I64 << 8 | data[1] as I64
+					got.Push(v)
+				}
+			}
+			_ => {}
+		}
+		e += 1
+	}
+	t.Equal(got.Len(), 1000)
+	var idx: I64 = 0
+	for idx < got.Len() {
+		t.Equal(got[idx], idx)
+		idx += 1
+	}
+}
+
+@Test
+fun TestReliableUnorderedUnderLoss(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	let chans: List[ChannelKind] = [.ReliableOrdered, .Unreliable, .ReliableUnordered]
+	opts.channels = chans
+	let net = LinkSimOptions{
+		lossPercent: 20
+		duplicatePercent: 10
+		minLatencyMs: 30
+		jitterMs: 40
+		seed: 888 as U64
+	}
+	let server = CoreTestMustServer(t, opts, 11 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 12 as U64)
+	var link = CoreTestNewLink(server, client, net)
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "client should connect")
+	var i: I64 = 0
+	for i < 1000 {
+		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		match link.client.Send(2, d) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("send failed: " + e.ToString())
+		}
+		i += 1
+	}
+	let seen: List[U8] = []
+	i = 0
+	for i < 1000 {
+		seen.Push(0 as U8)
+		i += 1
+	}
+	var count: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 6000 && count < 1000 {
+		let before = link.serverEvents.Len()
+		link.Step(10)
+		var e = before
+		for e < link.serverEvents.Len() {
+			match link.serverEvents[e] {
+				.Message(_, ch, data) => {
+					if ch == 2 && data.Len() == 2 {
+						let v = data[0] as I64 << 8 | data[1] as I64
+						if v >= 0 && v < 1000 {
+							seen.Set(v, 1 as U8)
+							count += 1
+						}
+					}
+				}
+				_ => {}
+			}
+			e += 1
+		}
+		ticks += 1
+	}
+	t.Equal(count, 1000)
+	var j: I64 = 0
+	for j < 1000 {
+		t.Equal(seen[j], 1 as U8)
+		j += 1
+	}
+}
+
+@Test
+fun TestUnreliableSequencedDropsOld(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	let chans: List[ChannelKind] = [.UnreliableSequenced]
+	opts.channels = chans
+	let net = LinkSimOptions{
+		lossPercent: 0
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 100
+		seed: 42 as U64
+	}
+	let server = CoreTestMustServer(t, opts, 21 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 22 as U64)
+	var link = CoreTestNewLink(server, client, net)
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "client should connect")
+	var sent: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 400 {
+		if sent < 200 && ticks >= 0 {
+			let d: List[U8] = [(sent >> 8 & 0xFF) as U8, (sent & 0xFF) as U8]
+			match link.client.Send(0, d) {
+				.Ok(_) => {}
+				.Err(e) => t.Fail("send failed: " + e.ToString())
+			}
+			sent += 1
+		}
+		link.Step(10)
+		ticks += 1
+	}
+	var got: List[I64] = []
+	var e: I64 = 0
+	for e < link.serverEvents.Len() {
+		match link.serverEvents[e] {
+			.Message(_, ch, data) => {
+				if ch == 0 && data.Len() == 2 {
+					let v = data[0] as I64 << 8 | data[1] as I64
+					got.Push(v)
+				}
+			}
+			_ => {}
+		}
+		e += 1
+	}
+	t.Assert(got.Len() > 0, "some sequenced messages should arrive")
+	var idx: I64 = 1
+	for idx < got.Len() {
+		t.Assert(got[idx] > got[idx - 1], "sequenced delivery must be strictly increasing")
+		idx += 1
+	}
+}
+
+@Test
+fun TestTimeoutDisconnect(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 31 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 32 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "connected")
+	let connId = link.client.ConnId()
+	// Exchange one message each way so both peers' lastRecv is fresh right before the cut.
+	match link.client.Send(1, bytes.FromStringBytes("x")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	var warm: I64 = 0
+	for warm < 5 {
+		link.Step(10)
+		warm += 1
+	}
+	let cutNow = link.now
+	let fullLoss = LinkSimOptions{
+		lossPercent: 100
+		duplicatePercent: 0
+		minLatencyMs: 0
+		jitterMs: 0
+		seed: 99 as U64
+	}
+	link.up = LinkSim.New(fullLoss)
+	link.down = LinkSim.New(fullLoss)
+	let serverBefore = link.serverEvents.Len()
+	let clientBefore = link.clientEvents.Len()
+	var serverTimeoutAt: I64 = -1
+	var clientTimeoutAt: I64 = -1
+	var ticks: I64 = 0
+	for ticks < 1200 && (serverTimeoutAt < 0 || clientTimeoutAt < 0) {
+		link.Step(10)
+		var e = serverBefore
+		for e < link.serverEvents.Len() {
+			if CoreTestEventIsTimeout(link.serverEvents[e], connId) {
+				serverTimeoutAt = link.now
+			}
+			e += 1
+		}
+		var c = clientBefore
+		for c < link.clientEvents.Len() {
+			if CoreTestEventIsTimeout(link.clientEvents[c], connId) {
+				clientTimeoutAt = link.now
+			}
+			c += 1
+		}
+		ticks += 1
+	}
+	t.Assert(serverTimeoutAt >= 0, "server must emit Timeout disconnect")
+	t.Assert(clientTimeoutAt >= 0, "client must emit Timeout disconnect")
+	let sd = serverTimeoutAt - cutNow
+	let cd = clientTimeoutAt - cutNow
+	t.Assert(sd >= 10000 - 30 && sd <= 10000 + 30, "server timeout delta should be ~10000, got " + I64ToString(sd))
+	t.Assert(cd >= 10000 - 30 && cd <= 10000 + 30, "client timeout delta should be ~10000, got " + I64ToString(cd))
+}
+
+@Test
+fun TestGracefulDisconnect(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 41 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 42 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	let connId = link.client.ConnId()
+	link.client.Disconnect(link.now)
+	var ticks: I64 = 0
+	for ticks < 10 {
+		link.Step(10)
+		ticks += 1
+	}
+	var foundRemote = false
+	var e: I64 = 0
+	for e < link.serverEvents.Len() {
+		if CoreTestEventIsRemoteClose(link.serverEvents[e], connId, 1 as U8) {
+			foundRemote = true
+		}
+		e += 1
+	}
+	t.Assert(foundRemote, "server should receive RemoteClose(1)")
+	match link.server.Send(connId, 0, bytes.FromStringBytes("x")) {
+		.Ok(_) => t.Fail("Send after disconnect must fail")
+		.Err(err) => {
+			match err.kind {
+				.NotConnected => {}
+				_ => t.Fail("expected NotConnected, got " + err.ToString())
+			}
+		}
+	}
+	t.Equal(link.server.ConnectionCount(), 0)
+}
+
+@Test
+fun TestEventOrdering(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 51 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 52 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	let connId = link.client.ConnId()
+	var i: I64 = 0
+	for i < 20 {
+		let d: List[U8] = [i as U8]
+		match link.client.Send(0, d) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+	var ticks: I64 = 0
+	for ticks < 200 {
+		link.Step(10)
+		ticks += 1
+	}
+	link.client.Disconnect(link.now)
+	ticks = 0
+	for ticks < 20 {
+		link.Step(10)
+		ticks += 1
+	}
+	var connectedIndex: I64 = -1
+	var disconnectedIndex: I64 = -1
+	var lastMsg: I64 = -1
+	var idx: I64 = 0
+	for idx < link.serverEvents.Len() {
+		match link.serverEvents[idx] {
+			.Connected(id) => {
+				if id == connId {
+					if connectedIndex < 0 {
+						connectedIndex = idx
+					}
+				}
+			}
+			.Message(id, ch, data) => {
+				if id == connId {
+					t.Assert(connectedIndex >= 0, "Connected must precede Messages")
+					t.Assert(disconnectedIndex < 0, "no Message after Disconnected")
+					if ch == 0 && data.Len() == 1 {
+						let v = data[0] as I64
+						t.Assert(v > lastMsg, "ReliableOrdered messages must arrive in order")
+						lastMsg = v
+					}
+				}
+			}
+			.Disconnected(id, _) => {
+				if id == connId {
+					if disconnectedIndex < 0 {
+						disconnectedIndex = idx
+					}
+				}
+			}
+		}
+		idx += 1
+	}
+	t.Assert(connectedIndex >= 0, "server must emit Connected")
+	t.Assert(disconnectedIndex >= 0, "server must emit Disconnected")
+	t.Assert(disconnectedIndex > connectedIndex, "Disconnected after Connected")
+}
