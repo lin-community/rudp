@@ -1,0 +1,475 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.rand
+import std.testing
+
+fun WireTestChannelsDefault() -> List[ChannelKind] {
+	let c: List[ChannelKind] = [.ReliableOrdered, .Unreliable]
+	c
+}
+
+fun WireTestFourChannels() -> List[ChannelKind] {
+	let c: List[ChannelKind] = [.ReliableOrdered, .Unreliable, .UnreliableSequenced, .ReliableUnordered]
+	c
+}
+
+fun WireTestHex(hex: String) -> List[U8] {
+	match bytes.HexDecode(hex) {
+		.Ok(b) => b
+		.Err(_) => {
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun WireTestAssertBytes(t: ^testing.Test, actual: List[U8], expected: List[U8]) {
+	t.Equal(actual.Len(), expected.Len())
+	if actual.Len() == expected.Len() {
+		var i: I64 = 0
+		for i < actual.Len() {
+			if actual[i] != expected[i] {
+				t.Fail("byte mismatch at " + I64ToString(i) + ": actual " + bytes.HexEncode(actual) + " expected " + bytes.HexEncode(expected))
+				return
+			}
+			i += 1
+		}
+	}
+}
+
+fun WireTestAssertMalformed(t: ^testing.Test, buf: List[U8]) {
+	let ch = WireTestChannelsDefault()
+	match DecodePacket(buf, ch) {
+		.Ok(_) => t.Fail("expected malformed packet error")
+		.Err(e) => {
+			match e.kind {
+				.Io => {}
+				_ => t.Fail("malformed packet must use RudpErrorKind.Io")
+			}
+			t.Assert(e.message.StartsWith("malformed: "), "message must start with malformed: , got: " + e.message)
+		}
+	}
+}
+
+@Test
+fun TestWireConnectRequestGolden(t: ^testing.Test) {
+	let p = WirePacket.ConnectRequest{
+		protocolId: 0x4C494E31 as U32
+		version: 1 as U8
+		clientNonce: 0x0102030405060708 as U64
+		layoutHash: 0xAABBCCDD as U32
+	}
+	let ch = WireTestChannelsDefault()
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire.Len(), 128)
+	let expected: List[U8] = WireTestHex("4c494e3101010102030405060708aabbccdd")
+	for expected.Len() < 128 {
+		expected.Push(0 as U8)
+	}
+	WireTestAssertBytes(t, wire, expected)
+	match DecodePacket(wire, ch) {
+		.Ok(.ConnectRequest{ protocolId: pid; version: v; clientNonce: nonce; layoutHash: hash }) => {
+			t.Equal(pid, 0x4C494E31 as U32)
+			t.Equal(v, 1 as U8)
+			t.Equal(nonce, 0x0102030405060708 as U64)
+			t.Equal(hash, 0xAABBCCDD as U32)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+	match PeekProtocolId(wire) {
+		.Some(pid) => t.Equal(pid, 0x4C494E31 as U32)
+		.None => t.Fail("protocol id should be present")
+	}
+}
+
+@Test
+fun TestWireKeepAliveGolden(t: ^testing.Test) {
+	let h = ConnHeader{
+		connId: 5 as U32
+		seq: 0x0010 as U16
+		ack: 0x0020 as U16
+		ackBits: 0x80000001 as U32
+		hasAck: true
+	}
+	let p = WirePacket.KeepAlive{ protocolId: 0x4C494E31 as U32; header: h }
+	let ch = WireTestChannelsDefault()
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	let expected = WireTestHex("4c494e3187000000050010002080000001")
+	WireTestAssertBytes(t, wire, expected)
+	match DecodePacket(wire, ch) {
+		.Ok(.KeepAlive{ protocolId: pid; header: hh }) => {
+			t.Equal(pid, 0x4C494E31 as U32)
+			t.Equal(hh.connId, 5 as U32)
+			t.Equal(hh.seq, 0x0010 as U16)
+			t.Equal(hh.ack, 0x0020 as U16)
+			t.Equal(hh.ackBits, 0x80000001 as U32)
+			t.Assert(hh.hasAck, "golden keepalive has ACK flag")
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+	// Connected packet without the ACK flag decodes with hasAck=false.
+	let noAck = WireTestHex("4c494e3107000000050010002080000001")
+	match DecodePacket(noAck, ch) {
+		.Ok(.KeepAlive{ header: hh }) => t.Assert(!hh.hasAck, "missing flag yields hasAck=false")
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode no-ack failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWirePayloadGolden(t: ^testing.Test) {
+	let ch = WireTestChannelsDefault()
+	let recs: List[MessageRecord] = [MessageRecord{ channel: 0; msgId: 0 as U16; data: bytes.FromStringBytes("abc") }, MessageRecord{ channel: 1; msgId: 0 as U16; data: WireTestHex("ff00") }]
+	let h = ConnHeader{
+		connId: 1 as U32
+		seq: 0 as U16
+		ack: 0 as U16
+		ackBits: 0 as U32
+		hasAck: false
+	}
+	let p = WirePacket.Payload{ protocolId: 0x4C494E31 as U32; header: h; records: recs }
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	let expected = WireTestHex("4c494e31060000000100000000000000000000000003616263010002ff00")
+	WireTestAssertBytes(t, wire, expected)
+	match DecodePacket(wire, ch) {
+		.Ok(.Payload{ protocolId: pid; header: hh; records: rs }) => {
+			t.Equal(pid, 0x4C494E31 as U32)
+			t.Equal(hh.connId, 1 as U32)
+			t.Assert(!hh.hasAck, "payload has no ack")
+			t.Equal(rs.Len(), 2)
+			t.Equal(rs[0].channel, 0)
+			t.Equal(rs[0].msgId, 0 as U16)
+			WireTestAssertBytes(t, rs[0].data, bytes.FromStringBytes("abc"))
+			t.Equal(rs[1].channel, 1)
+			WireTestAssertBytes(t, rs[1].data, WireTestHex("ff00"))
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireDisconnectGolden(t: ^testing.Test) {
+	let h = ConnHeader{
+		connId: 2 as U32
+		seq: 0x1234 as U16
+		ack: 0x5678 as U16
+		ackBits: 0x00000001 as U32
+		hasAck: true
+	}
+	let p = WirePacket.Disconnect{ protocolId: 0x4C494E31 as U32; header: h; reason: 1 as U8 }
+	let ch = WireTestChannelsDefault()
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire.Len(), 18)
+	t.Equal(wire[4], 0x88 as U8)
+	t.Equal(wire[17], 1 as U8)
+	let expected = WireTestHex("4c494e318800000002123456780000000101")
+	WireTestAssertBytes(t, wire, expected)
+	match DecodePacket(wire, ch) {
+		.Ok(.Disconnect{ header: hh; reason }) => {
+			t.Equal(hh.connId, 2 as U32)
+			t.Equal(hh.seq, 0x1234 as U16)
+			t.Equal(hh.ack, 0x5678 as U16)
+			t.Equal(hh.ackBits, 1 as U32)
+			t.Assert(hh.hasAck, "disconnect has ack flag")
+			t.Equal(reason, 1 as U8)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireChallengeGolden(t: ^testing.Test) {
+	let ch = WireTestChannelsDefault()
+	let cookie: List[U8] = []
+	var i: I64 = 0
+	for i < 16 {
+		cookie.Push(i as U8)
+		i += 1
+	}
+	let nonce = 0x0102030405060708 as U64
+	let issued = 0x1112131415161718 as U64
+	let p = WirePacket.Challenge{
+		protocolId: 0x4C494E31 as U32
+		clientNonce: nonce
+		issuedAtMs: issued
+		cookie: cookie
+	}
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire.Len(), 37)
+	t.Equal(wire[4], 2 as U8)
+	t.Equal(wire[5], 1 as U8)
+	t.Equal(wire[12], 8 as U8)
+	t.Equal(wire[13], 0x11 as U8)
+	t.Equal(wire[20], 0x18 as U8)
+	t.Equal(wire[21], 0 as U8)
+	t.Equal(wire[36], 15 as U8)
+	match DecodePacket(wire, ch) {
+		.Ok(.Challenge{ protocolId: pid; clientNonce: nn; issuedAtMs: ii; cookie: cc }) => {
+			t.Equal(pid, 0x4C494E31 as U32)
+			t.Equal(nn, nonce)
+			t.Equal(ii, issued)
+			WireTestAssertBytes(t, cc, cookie)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+	let p2 = WirePacket.ChallengeResponse{
+		protocolId: 0x4C494E31 as U32
+		clientNonce: nonce
+		issuedAtMs: issued
+		cookie: cookie
+	}
+	let wire2 = match EncodePacket(p2, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire2.Len(), 128)
+	t.Equal(wire2[4], 3 as U8)
+	var k: I64 = 37
+	for k < 128 {
+		t.Equal(wire2[k], 0 as U8)
+		k += 1
+	}
+	match DecodePacket(wire2, ch) {
+		.Ok(.ChallengeResponse{ clientNonce: nn; issuedAtMs: ii; cookie: cc }) => {
+			t.Equal(nn, nonce)
+			t.Equal(ii, issued)
+			WireTestAssertBytes(t, cc, cookie)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireAcceptGolden(t: ^testing.Test) {
+	let ch = WireTestChannelsDefault()
+	let p = WirePacket.ConnectAccept{
+		protocolId: 0x4C494E31 as U32
+		clientNonce: 0x0102030405060708 as U64
+		connId: 0x11223344 as U32
+		maxDatagramBytes: 1200 as U16
+	}
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire.Len(), 21)
+	t.Equal(wire[4], 4 as U8)
+	t.Equal(wire[5], 1 as U8)
+	t.Equal(wire[12], 8 as U8)
+	t.Equal(wire[13], 0x11 as U8)
+	t.Equal(wire[16], 0x44 as U8)
+	t.Equal(wire[17], (1200 >> 8 & 0xFF) as U8)
+	t.Equal(wire[18], (1200 & 0xFF) as U8)
+	t.Equal(wire[19], 0 as U8)
+	t.Equal(wire[20], 0 as U8)
+	match DecodePacket(wire, ch) {
+		.Ok(.ConnectAccept{ clientNonce: nn; connId: cid; maxDatagramBytes: mb }) => {
+			t.Equal(nn, 0x0102030405060708 as U64)
+			t.Equal(cid, 0x11223344 as U32)
+			t.Equal(mb, 1200 as U16)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireDenyGolden(t: ^testing.Test) {
+	let ch = WireTestChannelsDefault()
+	let p = WirePacket.ConnectDeny{
+		protocolId: 0x4C494E31 as U32
+		clientNonce: 0x0102030405060708 as U64
+		reason: 3 as U8
+	}
+	let wire = match EncodePacket(p, ch) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			List[U8].New()
+		}
+	}
+	t.Equal(wire.Len(), 14)
+	t.Equal(wire[4], 5 as U8)
+	t.Equal(wire[5], 1 as U8)
+	t.Equal(wire[12], 8 as U8)
+	t.Equal(wire[13], 3 as U8)
+	match DecodePacket(wire, ch) {
+		.Ok(.ConnectDeny{ clientNonce: nn; reason: r }) => {
+			t.Equal(nn, 0x0102030405060708 as U64)
+			t.Equal(r, 3 as U8)
+		}
+		.Ok(_) => t.Fail("wrong packet type")
+		.Err(e) => t.Fail("decode failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireRejectsMalformed(t: ^testing.Test) {
+	let ch = WireTestChannelsDefault()
+	// Valid request to derive malformed variants.
+	let reqPacket = WirePacket.ConnectRequest{
+		protocolId: 0x4C494E31 as U32
+		version: 1 as U8
+		clientNonce: 7 as U64
+		layoutHash: 9 as U32
+	}
+	let req = match EncodePacket(reqPacket, ch) {
+		.Ok(w) => w
+		.Err(_) => WireTestHex("4c494e3101010000000000000007" + "0000000900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+	}
+	// length 127
+	WireTestAssertMalformed(t, bytes.SliceBytes(req, 0, 127))
+	// length 129
+	let req129: List[U8] = []
+	bytes.AppendList(req129, req)
+	req129.Push(0 as U8)
+	WireTestAssertMalformed(t, req129)
+	// non-zero padding
+	let badPad: List[U8] = []
+	bytes.AppendList(badPad, req)
+	badPad[127] = 1 as U8
+	WireTestAssertMalformed(t, badPad)
+	// handshake with ACK flag
+	let badFlag: List[U8] = []
+	bytes.AppendList(badFlag, req)
+	badFlag[4] = 0x81 as U8
+	WireTestAssertMalformed(t, badFlag)
+	// unknown type 9
+	let unknown = WireTestHex("4c494e3109000000010000000000000000")
+	WireTestAssertMalformed(t, unknown)
+	// payload trailing record truncation
+	let truncRec = WireTestHex("4c494e31060000000100000000000000000000000000000361")
+	WireTestAssertMalformed(t, truncRec)
+	// channel out of range (channel 2 on 2-channel layout)
+	let badCh = WireTestHex("4c494e3106000000010000000000000000000000020000")
+	WireTestAssertMalformed(t, badCh)
+	// zero records
+	let zeroRecs = WireTestHex("4c494e3106000000010000000000000000000000")
+	WireTestAssertMalformed(t, zeroRecs)
+	// 65 records (default limit 64): channel 1, len 0 repeated
+	let many: List[U8] = WireTestHex("4c494e3106000000010000000000000000000000")
+	var i: I64 = 0
+	for i < 65 {
+		many.Push(1 as U8)
+		many.Push(0 as U8)
+		many.Push(0 as U8)
+		i += 1
+	}
+	WireTestAssertMalformed(t, many)
+	// keepalive too long
+	let ka = WireTestHex("4c494e318700000005001000208000000100")
+	WireTestAssertMalformed(t, ka)
+	// connect accept non-zero reserved
+	let acc = WireTestHex("4c494e310401020304050607081122334404b00001")
+	WireTestAssertMalformed(t, acc)
+	// challenge response non-zero padding
+	let cr: List[U8] = []
+	var k: I64 = 0
+	for k < 37 {
+		cr.Push(0 as U8)
+		k += 1
+	}
+	cr[4] = 3 as U8
+	for cr.Len() < 128 {
+		cr.Push(0 as U8)
+	}
+	cr[127] = 1 as U8
+	WireTestAssertMalformed(t, cr)
+	// PeekProtocolId on 4 bytes
+	let four = WireTestHex("4c494e31")
+	match PeekProtocolId(four) {
+		.None => {}
+		.Some(_) => t.Fail("PeekProtocolId on 4 bytes must be None")
+	}
+	// Four-channel layout accepts channel 2/3 records.
+	let ch4 = WireTestFourChannels()
+	let recs: List[MessageRecord] = [MessageRecord{ channel: 2; msgId: 0 as U16; data: bytes.FromStringBytes("x") }, MessageRecord{ channel: 3; msgId: 5 as U16; data: bytes.FromStringBytes("y") }]
+	let h4 = ConnHeader{
+		connId: 1 as U32
+		seq: 1 as U16
+		ack: 0 as U16
+		ackBits: 0 as U32
+		hasAck: true
+	}
+	match EncodePacket(WirePacket.Payload{ protocolId: 0x4C494E31 as U32; header: h4; records: recs }, ch4) {
+		.Ok(w) => {
+			match DecodePacket(w, ch4) {
+				.Ok(.Payload{ records: rs }) => {
+					t.Equal(rs.Len(), 2)
+					t.Equal(rs[0].channel, 2)
+					t.Equal(rs[1].channel, 3)
+					t.Equal(rs[1].msgId, 5 as U16)
+				}
+				.Ok(_) => t.Fail("wrong packet type")
+				.Err(e) => t.Fail("decode 4ch failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("encode 4ch failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestWireFuzzNoPanic(t: ^testing.Test) {
+	var rng = rand.Rng.Seed(7 as U64)
+	let ch = WireTestChannelsDefault()
+	var iter: I64 = 0
+	for iter < 20000 {
+		let len = rng.Range(0, 1301)
+		let buf: List[U8] = []
+		var i: I64 = 0
+		for i < len {
+			buf.Push(rng.Range(0, 256) as U8)
+			i += 1
+		}
+		match DecodePacket(buf, ch) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		_ = PeekProtocolId(buf)
+		iter += 1
+	}
+	t.Assert(true, "fuzz completed without panic")
+}
