@@ -8,7 +8,7 @@ Pure-Lin reliable UDP session layer for real-time games, telemetry, and collabor
 lin add lin-community/rudp
 ```
 
-Requires Lin `>=0.20.0` (adapted to `std.net` v2 IPv4/IPv6 sockets). Runtime dependencies are `lin-community/bytes >=0.3.0` and `lin-community/hmac >=0.1.3` (registry only, no path dependencies).
+Requires Lin `>=0.20.0` (adapted to `std.net` v2 IPv4/IPv6 sockets). Runtime dependencies are `lin-community/bytes ^0.3.1` and `lin-community/hmac ^0.1.4` (registry only, no path dependencies).
 
 ## Quick Start
 
@@ -203,14 +203,14 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 
 ## Performance
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.0 | aarch64-macos`:
+Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2 | aarch64-macos`:
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchWireEncodePayload10x100B` | 4.2 us | 9.7% | 4.4 us | 224.6 MB/s | 1.3 KB | 2 |
-| `BenchWireDecodePayload10x100B` | 14.5 us | 5.6% | 14.6 us | 65.8 MB/s | 3.1 KB | 22 |
-| `BenchPeerBuildOutgoing64Reliable` | 244.5 us | 7.4% | 246.2 us | 25.0 MB/s | 14.7 KB | 42 |
-| `BenchCoreRoundTrip1000Msgs` | 14.6 ms | 7.4% | 15.2 ms | 0.1 MB/s | 682.8 KB | 8820 |
+| `BenchWireEncodePayload10x100B` | 5.8 us | 16.4% | 6.0 us | 163.9 MB/s | 1.3 KB | 2 |
+| `BenchWireDecodePayload10x100B` | 15.7 us | 3.7% | 15.9 us | 60.7 MB/s | 3.1 KB | 22 |
+| `BenchPeerBuildOutgoing64Reliable` | 248.3 us | 7.4% | 260.3 us | 24.6 MB/s | 14.7 KB | 42 |
+| `BenchCoreRoundTrip1000Msgs` | 17.2 ms | 7.4% | 19.6 ms | 0.1 MB/s | 682.9 KB | 8828 |
 
 The UDP drivers reuse a single preallocated 65535-byte receive buffer per socket and send `List[U8]` payloads via `Slice[U8]` without String intermediate copies.
 
