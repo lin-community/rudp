@@ -92,6 +92,9 @@ fun WireMalformed(reason: String) -> RudpError {
 	RudpError.New(.Io, "malformed: " + reason)
 }
 
+// Hot decode loop: decoder bounds-checks before calling these readers. Direct
+// byte shifts benchmark faster than Option-returning core.bits.ReadU*BE wrappers
+// on 0.20.0 (matching the msgpack codec review finding), so keep them unchecked.
 fun WireReadU16(buf: List[U8], off: I64) -> U16 {
 	let b0 = buf[off] as U16
 	let b1 = buf[off + 1] as U16
@@ -141,15 +144,6 @@ fun WireCopyRange(buf: List[U8], start: I64, endExclusive: I64) -> List[U8] {
 /// Returns an independent byte copy of `src`, preallocated to `src.Len()`.
 fun WireCopyBytes(src: List[U8]) -> List[U8] {
 	WireCopyRange(src, 0, src.Len())
-}
-
-/// Copies the raw bytes of `s` into a preallocated `List[U8]`.
-fun WireBytesFromString(s: String) -> List[U8] {
-	let n = s.Len()
-	if n <= 0 { return List[U8].New() }
-	let out: List[U8] = List[U8].WithCapacity(n)
-	out.AppendSlice(s.Bytes())
-	out
 }
 
 fun WireAllZero(buf: List[U8], start: I64, endExclusive: I64) -> Bool {

@@ -2,7 +2,6 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import bytes
 import std.net
 import std.rand
 import std.time
@@ -13,6 +12,8 @@ pub struct RudpClient {
 	core: ClientCore
 	epoch: time.Instant
 	closed: Bool
+	recvBuf: List[U8] = List[U8].New()
+	serverAddr: net.SocketAddr = net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 0u16)
 }
 
 fun ClientReasonText(reason: DisconnectReason) -> String {
@@ -34,21 +35,24 @@ fun ClientReasonText(reason: DisconnectReason) -> String {
 }
 
 def RudpClient {
-	/// Resolves `host` if needed, binds `0.0.0.0:0`, creates the core, and queues the initial request.
+	/// Resolves `host` (IPv4 or IPv6), binds a wildcard socket of the matching
+	/// address family on an ephemeral port, creates the core, and queues the
+	/// initial request.
 	pub fun Connect(host: String, port: I64, opts: RudpOptions) -> RudpClient ! RudpError {
+		try NetValidatePort(port)
 		let seed = match rand.RandomU64() {
 			.Ok(v) => v
 			.Err(_) => return .Err(RudpError.New(.Io, "failed to obtain random seed"))
 		}
-		let resolved = match net.ResolveHost(host) {
-			.Ok(v) => v
-			.Err(msg) => return .Err(RudpError.New(.Io, msg))
-		}
-		var sock = match net.UdpSocket.Bind("0.0.0.0", 0) {
+		let resolved = try NetResolveHost(host)
+		let serverHost = resolved.ToString()
+		let serverAddr = net.SocketAddr.New(resolved, port as U16)
+		let wildcard = if resolved.IsV6() { net.IpAddr.UnspecifiedV6() } else { net.IpAddr.UnspecifiedV4() }
+		var sock = match net.UdpSocket.Bind(net.SocketAddr.New(wildcard, 0u16)) {
 			.Ok(s) => s
-			.Err(msg) => return .Err(RudpError.New(.Bind, msg))
+			.Err(err) => return .Err(RudpError.New(.Bind, err.ToString()))
 		}
-		let core = match ClientCore.New(opts, resolved, port, seed) {
+		let core = match ClientCore.New(opts, serverHost, port, seed) {
 			.Ok(c) => c
 			.Err(e) => {
 				sock.Close()
@@ -60,6 +64,8 @@ def RudpClient {
 			core: core
 			epoch: time.Instant.Now()
 			closed: false
+			recvBuf: List[U8].WithCapacity(UDP_RECV_BUF_BYTES)
+			serverAddr: serverAddr
 		}
 		let nowMs = client.epoch.Elapsed().AsMillis()
 		client.core.Connect(nowMs)
@@ -96,7 +102,7 @@ def RudpClient {
 		var i: I64 = 0
 		for i < out.Len() {
 			let d = out[i]
-			match self.sock.SendTo(bytes.ToStringBytes(d.data), d.host, d.port) {
+			match self.sock.SendTo(d.data.AsSlice(), self.serverAddr) {
 				.Ok(_) => {}
 				.Err(_) => {}
 			}
@@ -122,14 +128,16 @@ def RudpClient {
 			} else {
 				1
 			}
-			self.sock.SetReadTimeoutMs(wait)
-			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-038 (Windows WSAEMSGSIZE on small buffer).
-			match self.sock.RecvFrom(UDP_RECV_BUF_BYTES) {
+			self.sock.SetReadTimeout(time.Duration.FromMillis(wait))
+			// Full-size receive buffer preserves Windows/SOL semantics: oversize
+			// datagrams are observed and dropped instead of truncated.
+			self.recvBuf.Clear()
+			match self.sock.RecvFrom(self.recvBuf, UDP_RECV_BUF_BYTES) {
 				.Ok(pkt) => {
 					let nowMs = self.epoch.Elapsed().AsMillis()
-					let data = WireBytesFromString(pkt.data)
-					if data.Len() <= maxBytes {
-						self.core.HandleDatagram(pkt.host, pkt.port, data, nowMs)
+					if pkt.n <= maxBytes {
+						let data = WireCopyRange(self.recvBuf, 0, pkt.n)
+						self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
 					}
 					n += 1
 					first = false

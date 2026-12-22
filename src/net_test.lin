@@ -30,6 +30,25 @@ fun NetTestConnectClient(t: ^testing.Test, host: String, port: I64, opts: RudpOp
 }
 
 @When(BuildTarget.HAS_NET)
+fun NetTestBindRaw(t: ^testing.Test, ip: net.IpAddr) -> net.UdpSocket {
+	match net.UdpSocket.Bind(net.SocketAddr.New(ip, 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("raw bind failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+fun NetTestSendTo(t: ^testing.Test, var sock: net.UdpSocket, data: Slice[U8], addr: net.SocketAddr) {
+	match sock.SendTo(data, addr) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("raw send failed: " + e.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
 fun NetTestPumpConnect(t: ^testing.Test, var server: RudpServer, var client: RudpClient) -> U32 {
 	var foundId: U32 = 0 as U32
 	var i: I64 = 0
@@ -235,28 +254,23 @@ fun TestLoopbackOversizeDatagramDropped(t: ^testing.Test) {
 	let opts = RudpOptions.Default()
 	var server = NetTestBindServer(t, "127.0.0.1", opts)
 	let port = server.Port()
-	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
-		.Ok(s) => s
-		.Err(msg) => {
-			t.Fail("raw bind failed: " + msg)
-			panic "unreachable"
-		}
-	}
-	let sb = StringBuilder.New()
+	var raw = NetTestBindRaw(t, net.IpAddr.LocalhostV4())
+	let target = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	let payload: List[U8] = List[U8].WithCapacity(1300)
 	var i: I64 = 0
 	for i < 1300 {
-		sb.AppendByte(b'A')
+		payload.Push(b'A')
 		i += 1
 	}
-	match raw.SendTo(sb.Build(), "127.0.0.1", port) {
-		.Ok(_) => {}
-		.Err(msg) => t.Fail("raw send failed: " + msg)
-	}
+	let before = server.Stats()
+	NetTestSendTo(t, var raw, payload.AsSlice(), target)
 	match server.Poll(20) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("server poll failed: " + e.ToString())
 	}
-	t.Assert(server.Stats().droppedMalformed >= 1, "oversize datagram must increment droppedMalformed")
+	let after = server.Stats()
+	t.Assert(after.droppedMalformed >= before.droppedMalformed + 1, "oversize datagram must increment droppedMalformed")
+	t.Equal(after.recvErrors, before.recvErrors)
 	raw.Close()
 	server.Close()
 }
@@ -267,24 +281,19 @@ fun TestLoopbackGarbageNoPanic(t: ^testing.Test) {
 	let opts = RudpOptions.Default()
 	var server = NetTestBindServer(t, "127.0.0.1", opts)
 	let port = server.Port()
-	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
-		.Ok(s) => s
-		.Err(msg) => {
-			t.Fail("raw bind failed: " + msg)
-			panic "unreachable"
-		}
-	}
-	var rng = rand.Rng.Seed(20261221 as U64)
+	var raw = NetTestBindRaw(t, net.IpAddr.LocalhostV4())
+	let target = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	var rng = rand.Rng.FromSeed(20261221 as U64)
 	var i: I64 = 0
 	for i < 1000 {
-		let len = rng.Range(0, 1200)
-		let sb = StringBuilder.New()
+		let len = rng.NextRange(0, 1200)
+		let payload: List[U8] = List[U8].WithCapacity(len)
 		var k: I64 = 0
 		for k < len {
-			sb.AppendByte(rng.Range(0, 256) as U8)
+			payload.Push(rng.NextRange(0, 256) as U8)
 			k += 1
 		}
-		_ = raw.SendTo(sb.Build(), "127.0.0.1", port)
+		NetTestSendTo(t, var raw, payload.AsSlice(), target)
 		if i % 10 == 9 {
 			match server.Poll(1) {
 				.Ok(_) => {}
@@ -333,6 +342,139 @@ fun TestLoopbackGarbageNoPanic(t: ^testing.Test) {
 	}
 	t.Assert(gotMessage, "normal message should arrive after garbage flood")
 	raw.Close()
+	client.Close()
+	server.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+fun NetTestPumpEcho(t: ^testing.Test, var server: RudpServer, var client: RudpClient, payload: List[U8]) -> Bool {
+	match client.Send(0, payload) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("client reliable send failed: " + e.ToString())
+			return false
+		}
+	}
+	match client.Flush() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("client flush failed: " + e.ToString())
+			return false
+		}
+	}
+	var serverGot = false
+	var clientGot = false
+	var ticks: I64 = 0
+	for ticks < 200 && !(serverGot && clientGot) {
+		match server.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(cid, ch, data) => {
+							serverGot = true
+							match server.Send(cid, ch, data) {
+								.Ok(_) => {}
+								.Err(err) => t.Fail("server echo send failed: " + err.ToString())
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("server poll failed: " + err.ToString())
+		}
+		match server.Flush() {
+			.Ok(_) => {}
+			.Err(err) => t.Fail("server flush failed: " + err.ToString())
+		}
+		match client.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(_, _, data) => {
+							if data.Len() == payload.Len() {
+								clientGot = true
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("client poll failed: " + err.ToString())
+		}
+		ticks += 1
+	}
+	serverGot && clientGot
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackIPv6HandshakeAndEcho(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "::1", opts)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "::1", port, opts)
+	let connId = NetTestPumpConnect(t, var server, var client)
+	t.Assert(connId != 0 as U32, "IPv6 loopback handshake should complete")
+	let payload = bytes.FromStringBytes("ipv6-echo")
+	t.Assert(NetTestPumpEcho(t, var server, var client, payload), "IPv6 loopback echo should round-trip")
+	client.Close()
+	server.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestUdpZeroByteDatagramBoundary(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var raw = NetTestBindRaw(t, net.IpAddr.LocalhostV4())
+	let target = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	let before = server.Stats()
+	let empty: List[U8] = []
+	NetTestSendTo(t, var raw, empty.AsSlice(), target)
+	match server.Poll(20) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("server poll failed: " + e.ToString())
+	}
+	let after = server.Stats()
+	t.Assert(after.droppedWrongProtocol >= before.droppedWrongProtocol + 1, "0-byte datagram must be observed as an empty malformed packet")
+	t.Equal(after.recvErrors, before.recvErrors)
+	// A valid client must still connect after the 0-byte datagram.
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let cid = NetTestPumpConnect(t, var server, var client)
+	t.Assert(cid != 0 as U32, "handshake after 0-byte datagram should work")
+	raw.Close()
+	client.Close()
+	server.Close()
+}
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestDriverStructLiteralDefaultsCompatibility(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let legacyServer = RudpServer{
+		sock: server.sock
+		core: server.core
+		epoch: server.epoch
+		closed: true
+	}
+	t.Equal(legacyServer.recvBuf.Len(), 0)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	let legacyClient = RudpClient{
+		sock: client.sock
+		core: client.core
+		epoch: client.epoch
+		closed: true
+	}
+	t.Equal(legacyClient.recvBuf.Len(), 0)
+	t.Equal(legacyClient.serverAddr.port as I64, 0)
 	client.Close()
 	server.Close()
 }

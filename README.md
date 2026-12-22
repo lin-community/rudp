@@ -8,7 +8,7 @@ Pure-Lin reliable UDP session layer for real-time games, telemetry, and collabor
 lin add lin-community/rudp
 ```
 
-Requires Lin `>=0.19.2`. Runtime dependencies are `lin-community/bytes >=0.3.0` and `lin-community/hmac >=0.1.3` (registry only, no path dependencies).
+Requires Lin `>=0.20.0` (adapted to `std.net` v2 IPv4/IPv6 sockets). Runtime dependencies are `lin-community/bytes >=0.3.0` and `lin-community/hmac >=0.1.3` (registry only, no path dependencies).
 
 ## Quick Start
 
@@ -191,32 +191,34 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 
 ## Known Limitations
 
-- **IPv4 only**: `std.net` exposes only IPv4 (`SockAddrIn`); hosts are resolved via `std.net.ResolveHost` and IPv6 literals are not supported.
 - **No encryption or payload authentication**: the handshake cookie is only an HMAC-SHA256 anti-spoofing/amplification defense; payloads are sent in cleartext and are not authenticated.
 - **No full congestion control**: only `maxPacketsPerUpdate` per tick and the outbound/inbound token buckets are applied; there is no AIMD/cwnd/loss-based rate adaptation.
 - **No message fragmentation**: a single application message must be `<= maxDatagramBytes - 22` bytes (default 1178); larger messages return `TooLarge`.
 - **Channel layout must match**: both endpoints must use identical `channels` and `protocolId`; mismatch is denied during handshake via `ChannelLayoutHash`.
-- **Blocking + timeout socket model**: `std.net` is blocking; `Poll` waits at least 1 ms to drain after the first packet, and `UdpSocket.RecvFrom` cannot distinguish timeout from error (both return `Err("udp recvfrom failed")`; counted as `recvErrors`, upstream lin issue #30). Set read timeout is always at least 1 ms (`SetReadTimeoutMs(0)` would block forever).
-- **Oversized datagram handling**: sockets receive with a 65535-byte buffer so any IPv4 UDP datagram is observed in full; packets larger than `maxDatagramBytes` are dropped and counted in `droppedMalformed` consistently on Unix and Windows (Windows `RecvFrom` returns `WSAEMSGSIZE` instead of truncating when the buffer is too small).
+- **Blocking + timeout socket model**: `std.net` UDP sockets are blocking with an explicit read timeout (`SetReadTimeout(Duration)`); `Poll` waits at least 1 ms to drain after the first packet. Timeouts and would-block results end the poll batch without incrementing `recvErrors`; genuine socket errors still increment `recvErrors`.
+- **Oversized datagram handling**: sockets reuse a preallocated 65535-byte receive buffer so any IPv4 or IPv6 UDP datagram is observed in full; packets larger than `maxDatagramBytes` are dropped and counted in `droppedMalformed` consistently on Unix and Windows (Windows `RecvFrom` returns `WSAEMSGSIZE` instead of truncating when the buffer is too small).
+- **IPv4/IPv6**: hosts are resolved with `std.net.Resolve` (IPv4 preferred for dual-stack hostnames); bind/connect accept both IPv4 literals and IPv6 literals such as `::1`.
+- **Zero-byte datagrams**: an empty UDP datagram is received as a 0-byte packet and dropped as malformed by the cores without being confused with a timeout.
 - **Math/formatting note**: quantization does not use `core.math.Sqrt` (upstream #28); tests avoid `F64.ToString()` exponent formatting issues on Linux (upstream #27).
 
 ## Performance
 
-Measured with `lin bench src --samples 5 --format md` on `lin 0.19.2 | aarch64-macos`, machine `Mac18,5` (Apple arm64, macOS 27.3):
+Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.0 | aarch64-macos`:
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchWireEncodePayload10x100B` | 29.1 us | 8.3% | 30.0 us | 32.7 MB/s | 4.1 KB | 11 |
-| `BenchWireDecodePayload10x100B` | 73.3 us | 6.9% | 75.4 us | 13.0 MB/s | 3.8 KB | 74 |
-| `BenchPeerBuildOutgoing64Reliable` | 335.6 us | 11.4% | 355.5 us | 18.2 MB/s | 39.4 KB | 152 |
-| `BenchCoreRoundTrip1000Msgs` | 19.9 ms | 8.1% | 20.6 ms | 0.1 MB/s | 1.3 MB | 19226 |
+| `BenchWireEncodePayload10x100B` | 4.2 us | 9.7% | 4.4 us | 224.6 MB/s | 1.3 KB | 2 |
+| `BenchWireDecodePayload10x100B` | 14.5 us | 5.6% | 14.6 us | 65.8 MB/s | 3.1 KB | 22 |
+| `BenchPeerBuildOutgoing64Reliable` | 244.5 us | 7.4% | 246.2 us | 25.0 MB/s | 14.7 KB | 42 |
+| `BenchCoreRoundTrip1000Msgs` | 14.6 ms | 7.4% | 15.2 ms | 0.1 MB/s | 682.8 KB | 8820 |
+
+The UDP drivers reuse a single preallocated 65535-byte receive buffer per socket and send `List[U8]` payloads via `Slice[U8]` without String intermediate copies.
 
 ## Roadmap (0.2)
 
 - Message fragmentation/reassembly (`FRAGMENT` type, up to 256 fragments).
 - Encrypted channel (X25519 handshake, ChaCha20-Poly1305 payload, nonce = `connId || seq`, using the in-house `crypto` package).
 - Congestion control (loss-based AIMD send rate).
-- IPv6 support once `std.net` supports it.
 - Bit-level `BitWriter`/`BitReader` and snapshot delta compression.
 
 ## Testing & Benchmarks
@@ -226,7 +228,7 @@ lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache .
 lin test --no-cache --race .
-lin bench src --samples 5 --format md
+lin bench . --samples 5 --time 200ms
 ```
 
 ## License

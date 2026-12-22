@@ -1,0 +1,41 @@
+//! Shared `std.net` v2 helpers for the UDP driver layer.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+/// Resolves `host` and returns its preferred IP address (IPv4 first for
+/// dual-stack hostnames, preserving IPv4 compatibility).
+fun NetResolveHost(host: String) -> net.IpAddr ! RudpError {
+	let addrs = match net.Resolve(host) {
+		.Ok(v) => v
+		.Err(e) => return .Err(RudpError.New(.Io, e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(RudpError.New(.Io, "resolve failed: no addresses for " + host))
+	}
+	var ip = addrs[0]
+	var i: I64 = 0
+	for i < addrs.Len() {
+		if addrs[i].IsV4() {
+			ip = addrs[i]
+			break
+		}
+		i += 1
+	}
+	.Ok(ip)
+}
+
+/// Validates that a user-supplied port fits in `U16`.
+fun NetValidatePort(port: I64) -> Unit ! RudpError {
+	if port < 0 || port > 65535 {
+		return .Err(RudpError.New(.InvalidConfig, "port must be in [0, 65535]"))
+	}
+	.Ok(.())
+}
+
+/// Converts an outgoing datagram's canonical host/port back into a `SocketAddr`.
+fun NetDatagramAddr(host: String, port: I64) -> ?net.SocketAddr {
+	if port < 0 || port > 65535 { return .None }
+	net.SocketAddr.FromHostPort(host, port as U16)
+}
