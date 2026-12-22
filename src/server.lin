@@ -2,7 +2,6 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import bytes
 import std.net
 import std.rand
 import std.time
@@ -26,9 +25,25 @@ def RudpServer {
 			.Ok(v) => v
 			.Err(_) => return .Err(RudpError.New(.Io, "failed to obtain random seed"))
 		}
-		var sock = match net.UdpSocket.Bind(host, port) {
+		if port < 0 || port > 65535 {
+			return .Err(RudpError.New(.Bind, "port out of range (0..65535)"))
+		}
+		let bindIp = match net.IpAddr.Parse(host) {
+			.Some(ip) => ip
+			.None => {
+				let addrs = match net.Resolve(host) {
+					.Ok(list) => list
+					.Err(e) => return .Err(RudpError.New(.Bind, e.ToString()))
+				}
+				if addrs.Len() == 0 {
+					return .Err(RudpError.New(.Bind, "failed to resolve bind host"))
+				}
+				addrs[0]
+			}
+		}
+		var sock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, port as U16)) {
 			.Ok(s) => s
-			.Err(msg) => return .Err(RudpError.New(.Bind, msg))
+			.Err(e) => return .Err(RudpError.New(.Bind, e.ToString()))
 		}
 		let core = match ServerCore.New(opts, secret, seed) {
 			.Ok(c) => c
@@ -47,7 +62,7 @@ def RudpServer {
 
 	/// Returns the actual bound UDP port.
 	pub fun Port(self) -> I64 {
-		self.sock.Port()
+		self.sock.Port() as I64
 	}
 
 	fun SendPending(var self) {
@@ -55,9 +70,17 @@ def RudpServer {
 		var i: I64 = 0
 		for i < out.Len() {
 			let d = out[i]
-			match self.sock.SendTo(bytes.ToStringBytes(d.data), d.host, d.port) {
-				.Ok(_) => {}
-				.Err(_) => self.core.NoteSendError()
+			if d.port >= 0 && d.port <= 65535 {
+				if let .Some(ip) = net.IpAddr.Parse(d.host) {
+					match self.sock.SendTo(d.data.AsSlice(), net.SocketAddr.New(ip, d.port as U16)) {
+						.Ok(_) => {}
+						.Err(_) => self.core.NoteSendError()
+					}
+				} else {
+					self.core.NoteSendError()
+				}
+			} else {
+				self.core.NoteSendError()
 			}
 			i += 1
 		}
@@ -81,16 +104,16 @@ def RudpServer {
 			} else {
 				1
 			}
-			self.sock.SetReadTimeoutMs(wait)
+			self.sock.SetReadTimeout(time.Duration.FromMillis(wait))
 			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-038 (Windows WSAEMSGSIZE on small buffer).
-			match self.sock.RecvFrom(UDP_RECV_BUF_BYTES) {
+			let data: List[U8] = []
+			match self.sock.RecvFrom(data, UDP_RECV_BUF_BYTES) {
 				.Ok(pkt) => {
 					let nowMs = self.epoch.Elapsed().AsMillis()
-					let data = bytes.FromStringBytes(pkt.data)
 					if data.Len() > maxBytes {
 						self.core.NoteMalformed()
 					} else {
-						self.core.HandleDatagram(pkt.host, pkt.port, data, nowMs)
+						self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
 					}
 					n += 1
 					first = false

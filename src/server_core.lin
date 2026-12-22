@@ -66,7 +66,7 @@ def ServerCore {
 		.Ok(ServerCore{
 			opts: opts
 			secret: bytes.CloneBytes(secret)
-			rng: rand.Rng.Seed(seed)
+			rng: rand.Rng.FromSeed(seed)
 			peers: peers
 			addrToConn: addrToConn
 			recentlyClosed: recentlyClosed

@@ -235,22 +235,22 @@ fun TestLoopbackOversizeDatagramDropped(t: ^testing.Test) {
 	let opts = RudpOptions.Default()
 	var server = NetTestBindServer(t, "127.0.0.1", opts)
 	let port = server.Port()
-	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
+	var raw = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(s) => s
-		.Err(msg) => {
-			t.Fail("raw bind failed: " + msg)
+		.Err(e) => {
+			t.Fail("raw bind failed: " + e.ToString())
 			panic "unreachable"
 		}
 	}
-	let sb = StringBuilder.New()
+	let buf: List[U8] = []
 	var i: I64 = 0
 	for i < 1300 {
-		sb.AppendByte(b'A')
+		buf.Push(b'A')
 		i += 1
 	}
-	match raw.SendTo(sb.Build(), "127.0.0.1", port) {
+	match raw.SendTo(buf.AsSlice(), net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
 		.Ok(_) => {}
-		.Err(msg) => t.Fail("raw send failed: " + msg)
+		.Err(e) => t.Fail("raw send failed: " + e.ToString())
 	}
 	match server.Poll(20) {
 		.Ok(_) => {}
@@ -267,24 +267,25 @@ fun TestLoopbackGarbageNoPanic(t: ^testing.Test) {
 	let opts = RudpOptions.Default()
 	var server = NetTestBindServer(t, "127.0.0.1", opts)
 	let port = server.Port()
-	var raw = match net.UdpSocket.Bind("127.0.0.1", 0) {
+	var raw = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(s) => s
-		.Err(msg) => {
-			t.Fail("raw bind failed: " + msg)
+		.Err(e) => {
+			t.Fail("raw bind failed: " + e.ToString())
 			panic "unreachable"
 		}
 	}
-	var rng = rand.Rng.Seed(20261221 as U64)
+	var rng = rand.Rng.FromSeed(20261221 as U64)
+	let dst = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
 	var i: I64 = 0
 	for i < 1000 {
-		let len = rng.Range(0, 1200)
-		let sb = StringBuilder.New()
+		let len = rng.NextRange(0, 1200)
+		let buf: List[U8] = []
 		var k: I64 = 0
 		for k < len {
-			sb.AppendByte(rng.Range(0, 256) as U8)
+			buf.Push(rng.NextRange(0, 256) as U8)
 			k += 1
 		}
-		_ = raw.SendTo(sb.Build(), "127.0.0.1", port)
+		_ = raw.SendTo(buf.AsSlice(), dst)
 		if i % 10 == 9 {
 			match server.Poll(1) {
 				.Ok(_) => {}

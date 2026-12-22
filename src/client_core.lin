@@ -41,7 +41,7 @@ def ClientCore {
 			opts: opts
 			serverHost: serverHost
 			serverPort: serverPort
-			rng: rand.Rng.Seed(seed)
+			rng: rand.Rng.FromSeed(seed)
 			state: ClientState.Idle
 			clientNonce: 0 as U64
 			connectStartMs: 0

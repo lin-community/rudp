@@ -38,7 +38,7 @@ def LinkSim {
 	pub fun New(opts: LinkSimOptions) -> LinkSim {
 		LinkSim{
 			opts: opts
-			rng: rand.Rng.Seed(opts.seed)
+			rng: rand.Rng.FromSeed(opts.seed)
 			pending: []
 			nextOrder: 0
 		}
@@ -47,11 +47,11 @@ def LinkSim {
 	/// Enqueues `d` at `nowMs` applying loss, latency, and duplication in fixed RNG draw order.
 	pub fun Push(var self, d: Datagram, nowMs: I64) {
 		// Fixed draw order: loss roll, original latency, duplicate roll, duplicate latency.
-		let lossRoll = self.rng.Range(0, 100)
+		let lossRoll = self.rng.NextRange(0, 100)
 		let jitter = if self.opts.jitterMs > 0 { self.opts.jitterMs } else { 0 }
-		let latency1 = self.opts.minLatencyMs + self.rng.Range(0, jitter + 1)
-		let dupRoll = self.rng.Range(0, 100)
-		let latency2 = self.opts.minLatencyMs + self.rng.Range(0, jitter + 1)
+		let latency1 = self.opts.minLatencyMs + self.rng.NextRange(0, jitter + 1)
+		let dupRoll = self.rng.NextRange(0, 100)
+		let latency2 = self.opts.minLatencyMs + self.rng.NextRange(0, jitter + 1)
 		if lossRoll < self.opts.lossPercent { return }
 		self.pending.Push(SimEntry{ deliverAt: nowMs + latency1; order: self.nextOrder; datagram: d })
 		self.nextOrder += 1

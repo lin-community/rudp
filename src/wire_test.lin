@@ -453,15 +453,15 @@ fun TestWireRejectsMalformed(t: ^testing.Test) {
 
 @Test
 fun TestWireFuzzNoPanic(t: ^testing.Test) {
-	var rng = rand.Rng.Seed(7 as U64)
+	var rng = rand.Rng.FromSeed(7 as U64)
 	let ch = WireTestChannelsDefault()
 	var iter: I64 = 0
 	for iter < 20000 {
-		let len = rng.Range(0, 1301)
+		let len = rng.NextRange(0, 1301)
 		let buf: List[U8] = []
 		var i: I64 = 0
 		for i < len {
-			buf.Push(rng.Range(0, 256) as U8)
+			buf.Push(rng.NextRange(0, 256) as U8)
 			i += 1
 		}
 		match DecodePacket(buf, ch) {
