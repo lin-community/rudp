@@ -5,7 +5,7 @@ import hmac
 
 /// Computes the 16-byte server cookie binding `secret`, client address, nonce, and issue time.
 pub fun ComputeCookie(secret: List[U8], host: String, port: I64, clientNonce: U64, issuedAtMs: U64) -> List[U8] {
-	let portText = I64ToString(port)
+	let portText = port.ToString()
 	let msg: List[U8] = List[U8].WithCapacity(host.Len() + 1 + portText.Len() + 1 + 16)
 	bytes.AppendString(msg, host)
 	bytes.AppendString(msg, ":")

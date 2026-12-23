@@ -77,7 +77,7 @@ def ServerCore {
 	}
 
 	fun AddrKey(host: String, port: I64) -> String {
-		host + ":" + I64ToString(port)
+		host + ":" + port.ToString()
 	}
 
 	fun PushPacket(var self, host: String, port: I64, wire: List[U8]) {
@@ -343,7 +343,7 @@ def ServerCore {
 	pub fun Send(var self, connId: U32, channel: I64, data: List[U8]) -> Unit ! RudpError {
 		match self.peers.Get(connId) {
 			.Some(peer) => peer.QueueSend(channel, data)
-			.None => .Err(RudpError.New(.NotConnected, "unknown connection " + I64ToString(connId as I64)))
+			.None => .Err(RudpError.New(.NotConnected, "unknown connection " + (connId as I64).ToString()))
 		}
 	}
 

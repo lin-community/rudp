@@ -60,7 +60,7 @@ fun TestLinkSimLossRate(t: ^testing.Test) {
 		i += 1
 	}
 	let got = sim.TakeDue(0)
-	t.Assert(got.Len() >= 7600 && got.Len() <= 8400, "loss rate out of expected range, got " + I64ToString(got.Len()))
+	t.Assert(got.Len() >= 7600 && got.Len() <= 8400, "loss rate out of expected range, got " + got.Len().ToString())
 	t.Equal(sim.InFlight(), 0)
 }
 
@@ -145,7 +145,7 @@ fun TestQuantizeRangeError(t: ^testing.Test) {
 		let back = DequantizeRange(q, minV, maxV, bits)
 		let err = math.Abs(back - v)
 		if err > maxErr {
-			t.Fail("quantization error exceeds tolerance: " + I64ToString((err * 1000000000.0) as I64))
+			t.Fail("quantization error exceeds tolerance: " + ((err * 1000000000.0) as I64).ToString())
 		}
 		i += 1
 	}

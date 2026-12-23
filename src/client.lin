@@ -19,7 +19,7 @@ pub struct RudpClient {
 fun ClientReasonText(reason: DisconnectReason) -> String {
 	match reason {
 		.LocalClose => "local close"
-		.RemoteClose(b) => "remote close " + I64ToString(b as I64)
+		.RemoteClose(b) => "remote close " + (b as I64).ToString()
 		.Timeout => "timeout"
 		.ConnectTimeout => "connect timeout"
 		.Denied(d) => {

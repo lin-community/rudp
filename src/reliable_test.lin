@@ -65,7 +65,7 @@ fun TestReliableSenderWindowAndBacklog(t: ^testing.Test) {
 	for k < 266 {
 		match full.Enqueue(RelTestMsgByte(k)) {
 			.Ok(_) => {}
-			.Err(e) => t.Fail("enqueue " + I64ToString(k) + " unexpectedly failed: " + e.ToString())
+			.Err(e) => t.Fail("enqueue " + k.ToString() + " unexpectedly failed: " + e.ToString())
 		}
 		k += 1
 	}

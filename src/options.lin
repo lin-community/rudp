@@ -135,7 +135,7 @@ def RudpOptions {
 	pub fun Validate(self) -> Unit ! RudpError {
 		let n = self.channels.Len()
 		if n == 0 || n > MAX_CHANNELS {
-			return .Err(RudpError.New(.InvalidConfig, "channels count must be in [1, " + I64ToString(MAX_CHANNELS) + "]"))
+			return .Err(RudpError.New(.InvalidConfig, "channels count must be in [1, " + MAX_CHANNELS.ToString() + "]"))
 		}
 		if self.maxDatagramBytes < 576 || self.maxDatagramBytes > 1472 {
 			return .Err(RudpError.New(.InvalidConfig, "maxDatagramBytes must be in [576, 1472]"))

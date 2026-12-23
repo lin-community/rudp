@@ -110,10 +110,10 @@ def Peer {
 	/// Queues one application message on `channel`, copying unreliable payloads.
 	pub fun QueueSend(var self, channel: I64, data: List[U8]) -> Unit ! RudpError {
 		if channel < 0 || channel >= self.opts.channels.Len() {
-			return .Err(RudpError.New(.InvalidChannel, "channel out of range: " + I64ToString(channel)))
+			return .Err(RudpError.New(.InvalidChannel, "channel out of range: " + channel.ToString()))
 		}
 		if data.Len() > self.opts.MaxMessageBytes() {
-			return .Err(RudpError.New(.TooLarge, "message exceeds max size of " + I64ToString(self.opts.MaxMessageBytes()) + " bytes"))
+			return .Err(RudpError.New(.TooLarge, "message exceeds max size of " + self.opts.MaxMessageBytes().ToString() + " bytes"))
 		}
 		let kind = self.opts.channels[channel]
 		if kind.IsReliable() { return self.senders[channel].Enqueue(data) }

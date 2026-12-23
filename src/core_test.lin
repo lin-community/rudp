@@ -468,8 +468,8 @@ fun TestTimeoutDisconnect(t: ^testing.Test) {
 	t.Assert(clientTimeoutAt >= 0, "client must emit Timeout disconnect")
 	let sd = serverTimeoutAt - cutNow
 	let cd = clientTimeoutAt - cutNow
-	t.Assert(sd >= 10000 - 30 && sd <= 10000 + 30, "server timeout delta should be ~10000, got " + I64ToString(sd))
-	t.Assert(cd >= 10000 - 30 && cd <= 10000 + 30, "client timeout delta should be ~10000, got " + I64ToString(cd))
+	t.Assert(sd >= 10000 - 30 && sd <= 10000 + 30, "server timeout delta should be ~10000, got " + sd.ToString())
+	t.Assert(cd >= 10000 - 30 && cd <= 10000 + 30, "client timeout delta should be ~10000, got " + cd.ToString())
 }
 
 @Test

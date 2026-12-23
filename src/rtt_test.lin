@@ -17,7 +17,7 @@ fun TestRttEstimator(t: ^testing.Test) {
 	}
 	t.Equal(r.SrttMs(), 100)
 	let rto = r.RtoMs()
-	t.Assert(rto >= 110 && rto <= 120, "converged rto should be in [110,120], got " + I64ToString(rto))
+	t.Assert(rto >= 110 && rto <= 120, "converged rto should be in [110,120], got " + rto.ToString())
 	r.AddSample(5000)
 	t.Equal(r.RtoMs(), 2000)
 	// Negative samples are ignored.

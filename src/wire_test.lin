@@ -30,7 +30,7 @@ fun WireTestAssertBytes(t: ^testing.Test, actual: List[U8], expected: List[U8]) 
 		var i: I64 = 0
 		for i < actual.Len() {
 			if actual[i] != expected[i] {
-				t.Fail("byte mismatch at " + I64ToString(i) + ": actual " + bytes.HexEncode(actual) + " expected " + bytes.HexEncode(expected))
+				t.Fail("byte mismatch at " + i.ToString() + ": actual " + bytes.HexEncode(actual) + " expected " + bytes.HexEncode(expected))
 				return
 			}
 			i += 1
@@ -527,7 +527,7 @@ fun TestWireLargePayloadBoundaryAndCopies(t: ^testing.Test) {
 				for k < maxLen {
 					let want = ((k * 31 + 7) % 256) as U8
 					if rs[0].data[k] != want {
-						t.Fail("large payload byte mismatch at " + I64ToString(k))
+						t.Fail("large payload byte mismatch at " + k.ToString())
 						return
 					}
 					k += 1

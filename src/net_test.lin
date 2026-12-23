@@ -242,7 +242,7 @@ fun TestLoopbackClientTimeout(t: ^testing.Test) {
 	}
 	let elapsedMs = time.ElapsedNanos(startNs) / 1000000
 	t.Assert(foundTimeout, "client should emit Timeout event")
-	t.Assert(elapsedMs < 3500, "client timeout test should finish under 4 seconds, took " + I64ToString(elapsedMs) + "ms")
+	t.Assert(elapsedMs < 3500, "client timeout test should finish under 4 seconds, took " + elapsedMs.ToString() + "ms")
 	t.Assert(client.State() == .Disconnected, "client state should be Disconnected")
 	client.Close()
 	server.Close()

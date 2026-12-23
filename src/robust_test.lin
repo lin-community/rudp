@@ -62,7 +62,7 @@ fun TestLongRunWrap(t: ^testing.Test) {
 							let data = msgs[m].1
 							let id = data[0] as I64 << 24 | data[1] as I64 << 16 | data[2] as I64 << 8 | data[3] as I64
 							if id != expected {
-								t.Fail("unexpected reliable ordered id " + I64ToString(id) + " expected " + I64ToString(expected))
+								t.Fail("unexpected reliable ordered id " + id.ToString() + " expected " + expected.ToString())
 								return
 							}
 							expected += 1
