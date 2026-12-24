@@ -1,6 +1,6 @@
 [package]
 name = "rudp"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin reliable UDP session layer: stateless-cookie handshake, packet acks, reliable/unreliable channels, RTT/RTO, keepalive, rate limiting, quantization helpers, and a deterministic link simulator."
@@ -9,4 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/bytes" = ">=0.3.1"
-"lin-community/hmac" = ">=0.1.4"
+"lin-community/hmac" = ">=0.2.0"
