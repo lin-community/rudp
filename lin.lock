@@ -4,7 +4,7 @@ version = 1
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
-requested = "version:^0.3.1"
+requested = "version:>=0.3.1"
 rev = "037be1e44bf76b3324f8c0e254c31ed9c33f0b55"
 pkg = "lin-community/bytes"
 version = "0.3.1"
@@ -13,7 +13,7 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "hmac"
 git = "https://github.com/lin-community/hmac.git"
-requested = "version:^0.1.4"
+requested = "version:>=0.1.4"
 rev = "a1c6cbeb618120f64e3ab08c8d06fd84ba8ab402"
 pkg = "lin-community/hmac"
 version = "0.1.4"
