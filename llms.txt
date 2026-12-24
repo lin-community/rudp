@@ -1,0 +1,148 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+`std.net.UdpSocket` driver for `ClientCore` (single-owner, blocking-with-timeout poll model).
+- `pub struct RudpClient { /* private fields */ }` — Single-owner UDP client driver.
+- `pub fun RudpClient.Connect(host: String, port: I64, opts: RudpOptions) -> Result[RudpClient,RudpError]` — Resolves `host` (IPv4 or IPv6), binds a wildcard socket of the matching
+- `pub fun RudpClient.ConnectBlocking(host: String, port: I64, opts: RudpOptions) -> Result[RudpClient,RudpError]` — Blocking convenience: polls until connected or the handshake fails (`NotConnected`).
+- `pub fun RudpClient.Poll(var self, timeoutMs: I64) -> Result[List[RudpEvent],RudpError]` — Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
+- `pub fun RudpClient.Send(var self, channel: I64, data: List[U8]) -> Result[Unit,RudpError]` — Queues an application message; delivered on the next `Poll` or `Flush`.
+- `pub fun RudpClient.Flush(var self) -> Result[Unit,RudpError]` — Updates timers and immediately sends all pending outgoing datagrams without receiving.
+- `pub fun RudpClient.Disconnect(var self)` — Sends a disconnect packet if connected and marks the client disconnected.
+- `pub fun RudpClient.Close(var self)` — Disconnects if needed, flushes, and closes the UDP socket (idempotent).
+- `pub fun RudpClient.State(self) -> ClientState` — Returns the client lifecycle state.
+- `pub fun RudpClient.Stats(self) -> Option[ConnStats]` — Returns connection statistics while connected, or `.None`.
+- `pub enum ClientState { Idle SendingRequest SendingResponse Connected Disconnected }` — Lifecycle state of a `ClientCore` / `RudpClient`.
+- `pub struct ClientCore { /* private fields */ }` — Single-owner Sans-IO client state machine.
+- `pub fun ClientCore.New(opts: RudpOptions, serverHost: String, serverPort: I64, seed: U64) -> Result[ClientCore,RudpError]` — Creates a client core targeting `serverHost:serverPort`; `opts` must validate.
+- `pub fun ClientCore.Connect(var self, nowMs: I64)` — Starts the handshake from `Idle`; calls in any other state have no effect.
+- `pub fun ClientCore.HandleDatagram(var self, host: String, port: I64, data: List[U8], nowMs: I64)` — Handles one received datagram; datagrams from addresses other than the server are ignored.
+- `pub fun ClientCore.Update(var self, nowMs: I64)` — Advances handshake retries/timeouts and builds outgoing peer packets.
+- `pub fun ClientCore.Send(var self, channel: I64, data: List[U8]) -> Result[Unit,RudpError]` — Queues an application message; requires state `Connected`.
+- `pub fun ClientCore.Disconnect(var self, nowMs: I64)` — Sends a `DISCONNECT` (reason 1) if connected and marks the client disconnected.
+- `pub fun ClientCore.State(self) -> ClientState` — Returns the current client lifecycle state.
+- `pub fun ClientCore.ConnId(self) -> U32` — Returns the negotiated connection id while connected, or `0` otherwise.
+- `pub fun ClientCore.TakeOutgoing(var self) -> List[Datagram]` — Drains queued outgoing datagrams.
+- `pub fun ClientCore.TakeEvents(var self) -> List[RudpEvent]` — Drains queued events.
+- `pub fun ClientCore.Stats(self) -> Option[ConnStats]` — Returns connection statistics while connected, or `.None` otherwise.
+- `pub enum RudpErrorKind { InvalidConfig Bind Io TooLarge Backpressure NotConnected InvalidChannel Closed }` — Classification of rudp configuration, I/O, and session errors.
+- `pub struct RudpError { pub kind: RudpErrorKind pub message: String }` — Structured error returned by all fallible `rudp` APIs.
+- `pub fun RudpError.New(kind: RudpErrorKind, message: String) -> RudpError` — Creates a new `RudpError` with the given `kind` and `message`.
+- `pub fun RudpError.ToString(self) -> String`
+- `pub enum DenyReason { ServerFull VersionMismatch ChannelMismatch Refused }` — Reason carried by a `CONNECT_DENY` packet (wire values `1..4`).
+- `pub enum DisconnectReason { LocalClose RemoteClose(U8) Timeout ConnectTimeout Denied(DenyReason) ServerShutdown }` — Reason why a connection or client session ended.
+- `pub fun ComputeCookie(secret: List[U8], host: String, port: I64, clientNonce: U64, issuedAtMs: U64) -> List[U8]` — Computes the 16-byte server cookie binding `secret`, client address, nonce, and issue time.
+- `pub fun CookieEqual(a: List[U8], b: List[U8]) -> Bool` — Constant-time-ish comparison of two cookie byte lists (length mismatch returns false).
+- `pub const RELIABLE_WINDOW: I64` — Maximum number of unacknowledged reliable messages in flight per channel.
+- `pub const MAX_CHANNELS: I64` — Maximum number of channels supported by a single `RudpOptions` layout.
+- `pub const DEFAULT_PROTOCOL_ID: U32` — Default application protocol identifier (`"LIN1"`).
+- `pub enum ChannelKind { Unreliable UnreliableSequenced ReliableOrdered ReliableUnordered }` — Delivery semantics of one channel slot.
+- `pub fun ChannelKind.ToByte(self) -> U8` — Encodes this channel kind as its wire byte (`0..3`).
+- `pub fun ChannelKind.IsReliable(self) -> Bool` — Returns `true` for `ReliableOrdered` and `ReliableUnordered`.
+- `pub struct RudpOptions { pub protocolId: U32 pub channels: List[ChannelKind] pub maxDatagramBytes: I64 pub maxConnections: I64 pub keepAliveMs: I64 pub timeoutMs: I64 pub connectRetryMs: I64 pub connectTimeoutMs: I64 pub challengeTtlMs: I64 pub initialRtoMs: I64 pub minRtoMs: I64 pub maxRtoMs: I64 pub maxPendingReliable: I64 pub maxMessagesPerPacket: I64 pub maxPacketsPerUpdate: I64 pub recvPacketsPerSec: I64 pub recvBurstPackets: I64 pub handshakePerSec: I64 pub handshakeBurst: I64 pub recvBatchMax: I64 }` — Full configuration for a `rudp` server or client endpoint.
+- `pub fun RudpOptions.Default() -> RudpOptions` — Returns the default configuration.
+- `pub fun RudpOptions.Validate(self) -> Result[Unit,RudpError]` — Validates every option range, returning `.InvalidConfig` naming the offending field.
+- `pub fun RudpOptions.MaxMessageBytes(self) -> I64` — Returns the largest application message payload in bytes (`maxDatagramBytes - 22`).
+- `pub fun RudpOptions.ChannelLayoutHash(self) -> U32` — Computes the FNV-1a 32-bit hash of the channel layout in order.
+- `pub struct ConnStats { pub rttMs: I64 pub rtoMs: I64 pub packetsSent: I64 pub packetsRecv: I64 pub packetsAcked: I64 pub messagesSent: I64 pub messagesResent: I64 pub messagesDelivered: I64 pub pendingReliable: I64 pub droppedDuplicate: I64 pub droppedStale: I64 pub droppedRateLimited: I64 pub droppedUnreliableOverflow: I64 }` — Accumulated per-connection statistics.
+- `pub struct Peer { /* private fields */ }` — Single-connection protocol state. Not thread-safe; owned by one core/coroutine.
+- `pub fun Peer.New(opts: RudpOptions, connId: U32, host: String, port: I64, nowMs: I64) -> Peer` — Creates a new peer for `connId` at remote `host:port`.
+- `pub fun Peer.QueueSend(var self, channel: I64, data: List[U8]) -> Result[Unit,RudpError]` — Queues one application message on `channel`, copying unreliable payloads.
+- `pub fun Peer.OnPacket(var self, p: WirePacket, nowMs: I64) -> List[AnonPos(I64,List[U8])]` — Processes one decoded connected packet whose `connId` already matched this peer.
+- `pub fun Peer.BuildOutgoing(var self, nowMs: I64) -> List[List[U8]]` — Builds all packet byte buffers this peer should send this tick.
+- `pub fun Peer.BuildDisconnect(var self, reason: U8) -> List[U8]` — Builds an encoded `DISCONNECT` packet with the given reason byte.
+- `pub fun Peer.IsTimedOut(self, nowMs: I64) -> Bool` — Returns whether no valid packet has been received for `timeoutMs`.
+- `pub fun Peer.Stats(self) -> ConnStats` — Returns a snapshot of connection statistics including live RTT/RTO and pending reliable count.
+- `pub fun QuantizeRange(v: F64, min: F64, max: F64, bits: I64) -> U32` — Quantizes `v` in `[min, max]` to an unsigned integer in `[0, 2^bits - 1]`.
+- `pub fun DequantizeRange(q: U32, min: F64, max: F64, bits: I64) -> F64` — Dequantizes `q` from `[0, 2^bits - 1]` back into `[min, max]`.
+- `pub fun QuantizeAngle(radians: F64, bits: I64) -> U32` — Quantizes an angle in radians into `[0, 2^bits - 1]`, mapping the `2*pi` endpoint to `0`.
+- `pub fun DequantizeAngle(q: U32, bits: I64) -> F64` — Dequantizes an angular code produced by `QuantizeAngle` back into `[0, 2*pi)`.
+- `pub struct TokenBucket { /* private fields */ }` — Continuous-refill token bucket with millisecond timestamps.
+- `pub fun TokenBucket.New(ratePerSec: I64, burst: I64, nowMs: I64) -> TokenBucket` — Creates a full bucket at `nowMs` with `ratePerSec` tokens per second and capacity `burst`.
+- `pub fun TokenBucket.TryTake(var self, nowMs: I64) -> Bool` — Attempts to consume one token at `nowMs`; time moving backwards never refills.
+- `pub struct ReliableSender { /* private fields */ }` — Per-channel reliable sender with a 256-message window and bounded backlog.
+- `pub fun ReliableSender.New(maxPending: I64) -> ReliableSender` — Creates a sender whose backlog holds at most `maxPending` messages outside the window.
+- `pub fun ReliableSender.Enqueue(var self, data: List[U8]) -> Result[Unit,RudpError]` — Copies `data` into the reliable window, or into the backlog when the window is full.
+- `pub fun ReliableSender.Due(self, nowMs: I64, rtoMs: I64, maxRtoMs: I64) -> List[MessageRecord]` — Returns unsent or retransmit-due messages in ascending `msgId` order.
+- `pub fun ReliableSender.MarkSent(var self, msgId: U16, nowMs: I64)` — Records that `msgId` was sent at `nowMs`, incrementing its resend count after the first send.
+- `pub fun ReliableSender.MarkAcked(var self, msgId: U16)` — Marks `msgId` acknowledged, advances the window base, and refills from the backlog.
+- `pub fun ReliableSender.PendingCount(self) -> I64` — Returns window in-flight plus backlog message count.
+- `pub struct OrderedReceiver { /* private fields */ }` — In-order reliable receiver with a 256-message reorder ring.
+- `pub fun OrderedReceiver.New() -> OrderedReceiver` — Creates an ordered receiver expecting `msgId = 0`.
+- `pub fun OrderedReceiver.Receive(var self, msgId: U16, data: List[U8]) -> List[List[U8]]` — Accepts one message and returns all now-contiguous messages in order.
+- `pub struct UnorderedReceiver { /* private fields */ }` — Out-of-order reliable receiver with a 1024-message deduplication ring.
+- `pub fun UnorderedReceiver.New() -> UnorderedReceiver` — Creates an empty unordered receiver.
+- `pub fun UnorderedReceiver.Receive(var self, msgId: U16) -> Bool` — Returns `true` when `msgId` has not been seen in the ring; `false` for a duplicate.
+- `pub struct SequencedFilter { /* private fields */ }` — Packet-sequence filter used by `UnreliableSequenced` channels.
+- `pub fun SequencedFilter.New() -> SequencedFilter` — Creates a filter that accepts the first observed packet sequence.
+- `pub fun SequencedFilter.Accept(var self, packetSeq: U16) -> Bool` — Returns `true` (and updates the last sequence) only for the first or newer packet.
+- `pub fun SeqGreater(a: U16, b: U16) -> Bool` — Returns `true` when 16-bit sequence `a` is newer than `b` under serial-number wrap comparison.
+- `pub enum RecvVerdict { Accept Duplicate TooOld }` — Verdict of observing one packet sequence number in a `ReceiveWindow`.
+- `pub struct ReceiveWindow { /* private fields */ }` — Receive-side 32-bit acknowledgement-history window anchored at `remoteSeq`.
+- `pub fun ReceiveWindow.New() -> ReceiveWindow` — Creates an empty receive window with `hasAny = false`.
+- `pub fun ReceiveWindow.Observe(var self, seq: U16) -> RecvVerdict` — Observes a packet `seq`, updating the window and returning whether it is new, duplicate, or stale.
+- `pub fun ReceiveWindow.Ack(self) -> U16` — Returns the newest observed sequence number (`0` if nothing observed).
+- `pub fun ReceiveWindow.AckBits(self) -> U32` — Returns the 32-bit history bitmap (bit `i` = received `remoteSeq - 1 - i`).
+- `pub fun ReceiveWindow.HasAny(self) -> Bool` — Returns whether any packet has been observed.
+- `pub struct ReliableRef { pub channel: I64 pub msgId: U16 }` — Reference from a sent packet to one reliable message record it carried.
+- `pub struct SentPacketInfo { pub seq: U16 pub sentMs: I64 pub acked: Bool pub reliableRefs: List[ReliableRef] }` — Metadata remembered for each sent packet in `SentRing`.
+- `pub struct SentRing { /* private fields */ }` — Fixed 1024-slot ring tracking recently sent packets for ACK processing.
+- `pub fun SentRing.New() -> SentRing` — Creates an empty sent-packet ring.
+- `pub fun SentRing.Record(var self, info: SentPacketInfo)` — Records metadata for a sent packet, overwriting any older occupant of the slot.
+- `pub fun SentRing.ProcessAck(var self, ack: U16, ackBits: U32) -> List[SentPacketInfo]` — Processes an `ack`/`ackBits` pair, returning each newly acknowledged packet once.
+- `pub struct RttEstimator { /* private fields */ }` — Jacobson/Karels-style RTT estimator with clamped RTO.
+- `pub fun RttEstimator.New(initialRtoMs: I64, minRtoMs: I64, maxRtoMs: I64) -> RttEstimator` — Creates an estimator with no samples; `RtoMs()` returns `initialRtoMs` until the first sample.
+- `pub fun RttEstimator.AddSample(var self, rttMs: I64)` — Adds one round-trip sample in milliseconds; negative samples are ignored.
+- `pub fun RttEstimator.SrttMs(self) -> I64` — Returns the smoothed RTT in milliseconds (`0` before any sample).
+- `pub fun RttEstimator.RtoMs(self) -> I64` — Returns the current retransmission timeout in milliseconds within `[minRtoMs, maxRtoMs]`.
+- `pub struct RudpServer { /* private fields */ }` — Single-owner UDP server driver.
+- `pub fun RudpServer.Bind(host: String, port: I64, opts: RudpOptions) -> Result[RudpServer,RudpError]` — Binds an IPv4 or IPv6 UDP socket on `host:port` (`port 0` chooses an ephemeral port).
+- `pub fun RudpServer.Port(self) -> I64` — Returns the actual bound UDP port.
+- `pub fun RudpServer.Poll(var self, timeoutMs: I64) -> Result[List[RudpEvent],RudpError]` — Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
+- `pub fun RudpServer.Send(var self, connId: U32, channel: I64, data: List[U8]) -> Result[Unit,RudpError]` — Queues an application message; delivered on the next `Poll` or `Flush`.
+- `pub fun RudpServer.Flush(var self) -> Result[Unit,RudpError]` — Updates timers and immediately sends all pending outgoing datagrams without receiving.
+- `pub fun RudpServer.Disconnect(var self, connId: U32)` — Sends a disconnect to `connId` (three copies) and forgets the connection.
+- `pub fun RudpServer.Close(var self)` — Sends `ServerShutdown` disconnects to every connection, flushes them, and closes the socket.
+- `pub fun RudpServer.ConnStatsOf(self, connId: U32) -> Option[ConnStats]` — Returns stats for `connId`, or `.None` if unknown.
+- `pub fun RudpServer.Stats(self) -> ServerStats` — Returns server-wide statistics.
+- `pub struct ServerStats { pub connections: I64 pub droppedMalformed: I64 pub droppedWrongProtocol: I64 pub droppedUnknownConn: I64 pub droppedHandshakeRateLimited: I64 pub droppedBadCookie: I64 pub droppedStaleChallenge: I64 pub recvErrors: I64 pub sendErrors: I64 }` — Server-wide counters and connection count.
+- `pub enum RudpEvent { Connected(U32) Message(U32, I64, List[U8]) Disconnected(U32, DisconnectReason) }` — Events emitted by `ServerCore` and `ClientCore`.
+- `pub struct ServerCore { /* private fields */ }` — Single-owner Sans-IO server state machine.
+- `pub fun ServerCore.New(opts: RudpOptions, secret: List[U8], seed: U64) -> Result[ServerCore,RudpError]` — Creates a server core; `secret` must be exactly 32 bytes and `opts` must validate.
+- `pub fun ServerCore.HandleDatagram(var self, host: String, port: I64, data: List[U8], nowMs: I64)` — Handles one received datagram from `host:port` at simulated time `nowMs`.
+- `pub fun ServerCore.Update(var self, nowMs: I64)` — Advances timers and builds outgoing packets for all live peers.
+- `pub fun ServerCore.Send(var self, connId: U32, channel: I64, data: List[U8]) -> Result[Unit,RudpError]` — Queues an application message on a connection, or returns `NotConnected` if unknown.
+- `pub fun ServerCore.Disconnect(var self, connId: U32, nowMs: I64)` — Sends three `DISCONNECT` packets and removes a connection; unknown ids are ignored.
+- `pub fun ServerCore.DisconnectAll(var self, reason: DisconnectReason, nowMs: I64)` — Disconnects every live connection with the given reason and wire reason byte.
+- `pub fun ServerCore.TakeOutgoing(var self) -> List[Datagram]` — Drains queued outgoing datagrams.
+- `pub fun ServerCore.TakeEvents(var self) -> List[RudpEvent]` — Drains queued events.
+- `pub fun ServerCore.ConnectionCount(self) -> I64` — Returns the number of live connections.
+- `pub fun ServerCore.ConnStatsOf(self, connId: U32) -> Option[ConnStats]` — Returns a snapshot of statistics for `connId`, or `.None` if unknown.
+- `pub fun ServerCore.Stats(self) -> ServerStats` — Returns server-wide statistics including the current live connection count.
+- `pub struct Datagram { pub host: String pub port: I64 pub data: List[U8] }` — A single UDP datagram addressed by host/port with raw payload bytes.
+- `pub struct LinkSimOptions { pub lossPercent: I64 pub duplicatePercent: I64 pub minLatencyMs: I64 pub jitterMs: I64 pub seed: U64 }` — Configuration for `LinkSim`.
+- `pub struct LinkSim { /* private fields */ }` — Configuration for `LinkSim`.
+- `pub fun LinkSim.New(opts: LinkSimOptions) -> LinkSim` — Creates a simulator whose RNG is seeded solely from `opts.seed`.
+- `pub fun LinkSim.Push(var self, d: Datagram, nowMs: I64)` — Enqueues `d` at `nowMs` applying loss, latency, and duplication in fixed RNG draw order.
+- `pub fun LinkSim.TakeDue(var self, nowMs: I64) -> List[Datagram]` — Removes and returns all datagrams due at `nowMs`, ordered by `(deliverAt, enqueue order)`.
+- `pub fun LinkSim.InFlight(self) -> I64` — Returns the number of datagrams currently scheduled (including duplicates).
+- `pub struct MessageRecord { pub channel: I64 pub msgId: U16 pub data: List[U8] }` — One application message carried in a `PAYLOAD` packet.
+- `pub struct ConnHeader { pub connId: U32 pub seq: U16 pub ack: U16 pub ackBits: U32 pub hasAck: Bool }` — Common 12-byte connected packet header following the protocol id and type byte.
+- `pub enum WirePacket { ConnectRequest(U32, U8, U64, U32) Challenge(U32, U64, U64, List[U8]) ChallengeResponse(U32, U64, U64, List[U8]) ConnectAccept(U32, U64, U32, U16) ConnectDeny(U32, U64, U8) Payload(U32, ConnHeader, List[MessageRecord]) KeepAlive(U32, ConnHeader) Disconnect(U32, ConnHeader, U8) }` — Decoded wire packet.
+- `pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> Result[List[U8],RudpError]` — Encodes `p` into a fresh big-endian byte buffer according to the channel layout.
+- `pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> Result[WirePacket,RudpError]` — Decodes one UDP payload into a `WirePacket`, rejecting malformed input.
+- `pub fun PeekProtocolId(buf: List[U8]) -> Option[U32]` — Peeks the 32-bit protocol id from the first four bytes, or `.None` if shorter than five bytes.
+
