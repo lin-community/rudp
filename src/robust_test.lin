@@ -37,9 +37,14 @@ fun TestLongRunWrap(t: ^testing.Test) {
 	for ticks < 200000 && received < 70000 {
 		var qcount: I64 = 0
 		for qcount < 32 && queued < 70000 {
-			if a.Stats().pendingReliable >= 1024 { break }
+			if a.Stats().pendingReliable >= 1024 {
+				break
+			}
 			let id = queued
-			let d: List[U8] = [(id >> 24 & 0xFF) as U8, (id >> 16 & 0xFF) as U8, (id >> 8 & 0xFF) as U8, (id & 0xFF) as U8]
+			let d: List[U8] = [
+				((id >> 24) & 0xFF) as U8, ((id >> 16) & 0xFF) as U8, ((id >> 8) & 0xFF) as U8,
+				(id & 0xFF) as U8,
+			]
 			match a.QueueSend(0, d) {
 				.Ok(_) => {
 					queued += 1
@@ -60,7 +65,8 @@ fun TestLongRunWrap(t: ^testing.Test) {
 					for m < msgs.Len() {
 						if msgs[m].0 == 0 && msgs[m].1.Len() == 4 {
 							let data = msgs[m].1
-							let id = data[0] as I64 << 24 | data[1] as I64 << 16 | data[2] as I64 << 8 | data[3] as I64
+							let id = ((data[0] as I64) << 24) | ((data[1] as I64) << 16) |
+								((data[2] as I64) << 8) | (data[3] as I64)
 							if id != expected {
 								t.Fail("unexpected reliable ordered id " + id.ToString() + " expected " + expected.ToString())
 								return
@@ -198,7 +204,10 @@ fun TestManyClients(t: ^testing.Test) {
 	for ci < 64 {
 		var seq: I64 = 0
 		for seq < 100 {
-			let d: List[U8] = [(ci >> 8 & 0xFF) as U8, (ci & 0xFF) as U8, (seq >> 8 & 0xFF) as U8, (seq & 0xFF) as U8]
+			let d: List[U8] = [
+				((ci >> 8) & 0xFF) as U8, (ci & 0xFF) as U8, ((seq >> 8) & 0xFF) as U8,
+				(seq & 0xFF) as U8,
+			]
 			match clients[ci].Send(0, d) {
 				.Ok(_) => {}
 				.Err(err) => t.Fail("client send failed: " + err.ToString())
@@ -267,8 +276,8 @@ fun TestManyClients(t: ^testing.Test) {
 			match sevs[se] {
 				.Message(_, ch, data) => {
 					if ch == 0 && data.Len() == 4 {
-						let cidx = data[0] as I64 << 8 | data[1] as I64
-						let seq = data[2] as I64 << 8 | data[3] as I64
+						let cidx = ((data[0] as I64) << 8) | (data[1] as I64)
+						let seq = ((data[2] as I64) << 8) | (data[3] as I64)
 						if cidx >= 0 && cidx < 64 {
 							if seq == nextSeq[cidx] {
 								nextSeq.Set(cidx, seq + 1)
@@ -320,7 +329,7 @@ fun TestFuzzServerCore(t: ^testing.Test) {
 				protocolId: opts.protocolId
 				version: rng.NextRange(0, 3) as U8
 				clientNonce: rng.NextU64()
-				layoutHash: (rng.NextU64() & 0xFFFFFFFF as U64) as U32
+				layoutHash: (rng.NextU64() & (0xFFFFFFFF as U64)) as U32
 			}
 			let wire = RobustTestEncode(opts, pkt)
 			server.HandleDatagram("10.1.0.2", 6100, wire, now)

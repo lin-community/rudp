@@ -10,7 +10,9 @@ fun WireTestChannelsDefault() -> List[ChannelKind] {
 }
 
 fun WireTestFourChannels() -> List[ChannelKind] {
-	let c: List[ChannelKind] = [.ReliableOrdered, .Unreliable, .UnreliableSequenced, .ReliableUnordered]
+	let c: List[ChannelKind] = [
+		.ReliableOrdered, .Unreliable, .UnreliableSequenced, .ReliableUnordered,
+	]
 	c
 }
 
@@ -30,7 +32,8 @@ fun WireTestAssertBytes(t: ^testing.Test, actual: List[U8], expected: List[U8]) 
 		var i: I64 = 0
 		for i < actual.Len() {
 			if actual[i] != expected[i] {
-				t.Fail("byte mismatch at " + i.ToString() + ": actual " + bytes.HexEncode(actual) + " expected " + bytes.HexEncode(expected))
+				t.Fail("byte mismatch at " + i.ToString() + ": actual " + bytes.HexEncode(actual) +
+					" expected " + bytes.HexEncode(expected))
 				return
 			}
 			i += 1
@@ -134,7 +137,10 @@ fun TestWireKeepAliveGolden(t: ^testing.Test) {
 @Test
 fun TestWirePayloadGolden(t: ^testing.Test) {
 	let ch = WireTestChannelsDefault()
-	let recs: List[MessageRecord] = [MessageRecord{ channel: 0; msgId: 0 as U16; data: bytes.FromStringBytes("abc") }, MessageRecord{ channel: 1; msgId: 0 as U16; data: WireTestHex("ff00") }]
+	let recs: List[MessageRecord] = [
+		MessageRecord{ channel: 0; msgId: 0 as U16; data: bytes.FromStringBytes("abc") },
+		MessageRecord{ channel: 1; msgId: 0 as U16; data: WireTestHex("ff00") },
+	]
 	let h = ConnHeader{
 		connId: 1 as U32
 		seq: 0 as U16
@@ -301,7 +307,7 @@ fun TestWireAcceptGolden(t: ^testing.Test) {
 	t.Equal(wire[12], 8 as U8)
 	t.Equal(wire[13], 0x11 as U8)
 	t.Equal(wire[16], 0x44 as U8)
-	t.Equal(wire[17], (1200 >> 8 & 0xFF) as U8)
+	t.Equal(wire[17], ((1200 >> 8) & 0xFF) as U8)
 	t.Equal(wire[18], (1200 & 0xFF) as U8)
 	t.Equal(wire[19], 0 as U8)
 	t.Equal(wire[20], 0 as U8)
@@ -426,7 +432,10 @@ fun TestWireRejectsMalformed(t: ^testing.Test) {
 	}
 	// Four-channel layout accepts channel 2/3 records.
 	let ch4 = WireTestFourChannels()
-	let recs: List[MessageRecord] = [MessageRecord{ channel: 2; msgId: 0 as U16; data: bytes.FromStringBytes("x") }, MessageRecord{ channel: 3; msgId: 5 as U16; data: bytes.FromStringBytes("y") }]
+	let recs: List[MessageRecord] = [
+		MessageRecord{ channel: 2; msgId: 0 as U16; data: bytes.FromStringBytes("x") },
+		MessageRecord{ channel: 3; msgId: 5 as U16; data: bytes.FromStringBytes("y") },
+	]
 	let h4 = ConnHeader{
 		connId: 1 as U32
 		seq: 1 as U16
@@ -504,7 +513,7 @@ fun TestWireLargePayloadBoundaryAndCopies(t: ^testing.Test) {
 	}
 	t.Equal(wire.Len(), opts.maxDatagramBytes)
 	// Encoding copied the payload: mutating the source list must not alter the wire bytes.
-	payload.Set(0, payload[0] ^ 0xFF as U8)
+	payload.Set(0, payload[0] ^ (0xFF as U8))
 	let dataStart = 17 + 1 + 2 + 2
 	t.Equal(wire[dataStart], 7 as U8)
 	let decoded = match DecodePacket(wire, ch) {
@@ -533,7 +542,7 @@ fun TestWireLargePayloadBoundaryAndCopies(t: ^testing.Test) {
 					k += 1
 				}
 				// Decoding copied the record bytes: mutating the wire must not alter decoded data.
-				wire.Set(dataStart, wire[dataStart] ^ 0xFF as U8)
+				wire.Set(dataStart, wire[dataStart] ^ (0xFF as U8))
 				t.Equal(rs[0].data[0], 7 as U8)
 			}
 		}

@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import bytes
 import std.testing
 
 fun RelTestExpectBackpressure(t: ^testing.Test, res: Unit ! RudpError) {

@@ -16,7 +16,14 @@ fun HandshakeTestRequest(opts: RudpOptions, nonce: U64, version: U8, hash: U32) 
 	}
 }
 
-fun HandshakeTestResponse(opts: RudpOptions, secret: List[U8], host: String, port: I64, nonce: U64, issuedAt: U64) -> List[U8] {
+fun HandshakeTestResponse(
+	opts: RudpOptions,
+	secret: List[U8],
+	host: String,
+	port: I64,
+	nonce: U64,
+	issuedAt: U64,
+) -> List[U8] {
 	let cookie = ComputeCookie(secret, host, port, nonce, issuedAt)
 	let pkt = WirePacket.ChallengeResponse{
 		protocolId: opts.protocolId
@@ -43,11 +50,17 @@ fun TestCookieDeterministicAndTamper(t: ^testing.Test) {
 	t.Assert(CookieEqual(c1, c2), "same inputs produce same cookie")
 	t.Assert(!CookieEqual(c1, ComputeCookie(secret, "127.0.0.2", port, nonce, issued)), "host change alters cookie")
 	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port + 1, nonce, issued)), "port change alters cookie")
-	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port, nonce + 1 as U64, issued)), "nonce change alters cookie")
-	t.Assert(!CookieEqual(c1, ComputeCookie(secret, host, port, nonce, issued + 1 as U64)), "issuedAt change alters cookie")
+	t.Assert(
+		!CookieEqual(c1, ComputeCookie(secret, host, port, nonce + 1 as U64, issued)),
+		"nonce change alters cookie",
+	)
+	t.Assert(
+		!CookieEqual(c1, ComputeCookie(secret, host, port, nonce, issued + 1 as U64)),
+		"issuedAt change alters cookie",
+	)
 	let tampered: List[U8] = []
 	bytes.AppendList(tampered, c1)
-	tampered[0] = tampered[0] ^ 1 as U8
+	tampered[0] = tampered[0] ^ (1 as U8)
 	t.Assert(!CookieEqual(c1, tampered), "tampered cookie differs")
 	let short: List[U8] = [1 as U8]
 	t.Assert(!CookieEqual(c1, short), "length mismatch differs")
@@ -144,7 +157,7 @@ fun TestHandshakeBadCookie(t: ^testing.Test) {
 	let cookie = ComputeCookie(secret, host, port, nonce, issued)
 	let tampered: List[U8] = []
 	bytes.AppendList(tampered, cookie)
-	tampered[0] = tampered[0] ^ 0x80 as U8
+	tampered[0] = tampered[0] ^ (0x80 as U8)
 	let pkt = WirePacket.ChallengeResponse{
 		protocolId: opts.protocolId
 		clientNonce: nonce

@@ -36,6 +36,8 @@ fun NetValidatePort(port: I64) -> Unit ! RudpError {
 
 /// Converts an outgoing datagram's canonical host/port back into a `SocketAddr`.
 fun NetDatagramAddr(host: String, port: I64) -> ?net.SocketAddr {
-	if port < 0 || port > 65535 { return .None }
+	if port < 0 || port > 65535 {
+		return .None
+	}
 	net.SocketAddr.FromHostPort(host, port as U16)
 }

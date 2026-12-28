@@ -82,7 +82,9 @@ def ClientCore {
 
 	/// Starts the handshake from `Idle`; calls in any other state have no effect.
 	pub fun Connect(var self, nowMs: I64) {
-		if self.state != .Idle { return }
+		if self.state != .Idle {
+			return
+		}
 		self.clientNonce = self.rng.NextU64()
 		self.connectStartMs = nowMs
 		self.lastHandshakeSendMs = nowMs
@@ -92,12 +94,16 @@ def ClientCore {
 
 	/// Handles one received datagram; datagrams from addresses other than the server are ignored.
 	pub fun HandleDatagram(var self, host: String, port: I64, data: List[U8], nowMs: I64) {
-		if host != self.serverHost || port != self.serverPort { return }
+		if host != self.serverHost || port != self.serverPort {
+			return
+		}
 		let pid = match PeekProtocolId(data) {
 			.Some(v) => v
 			.None => return
 		}
-		if pid != self.opts.protocolId { return }
+		if pid != self.opts.protocolId {
+			return
+		}
 		let pkt = match DecodePacket(data, self.opts.channels) {
 			.Ok(p) => p
 			.Err(_) => return
@@ -109,7 +115,9 @@ def ClientCore {
 				match pkt {
 					.Challenge{ protocolId: p; clientNonce: nonce; issuedAtMs: issued; cookie } => {
 						_ = p
-						if nonce != self.clientNonce { return }
+						if nonce != self.clientNonce {
+							return
+						}
 						self.issuedAtMs = issued
 						self.cookie = WireCopyBytes(cookie)
 						self.state = .SendingResponse
@@ -117,7 +125,9 @@ def ClientCore {
 						self.lastHandshakeSendMs = nowMs
 					}
 					.ConnectDeny{ clientNonce: nonce; reason } => {
-						if nonce != self.clientNonce { return }
+						if nonce != self.clientNonce {
+							return
+						}
 						let dr = match DenyReasonFromByte(reason) {
 							.Some(r) => r
 							.None => DenyReason.Refused
@@ -132,7 +142,9 @@ def ClientCore {
 				match pkt {
 					.ConnectAccept{ clientNonce: nonce; connId: cid; maxDatagramBytes: maxBytes } => {
 						_ = maxBytes
-						if nonce != self.clientNonce { return }
+						if nonce != self.clientNonce {
+							return
+						}
 						let peerPtr = box Peer.New(self.opts, cid, self.serverHost, self.serverPort, nowMs)
 						self.peer = .Some(peerPtr)
 						self.connId = cid
@@ -140,7 +152,9 @@ def ClientCore {
 						self.events.Push(RudpEvent.Connected(cid))
 					}
 					.ConnectDeny{ clientNonce: nonce; reason } => {
-						if nonce != self.clientNonce { return }
+						if nonce != self.clientNonce {
+							return
+						}
 						let dr = match DenyReasonFromByte(reason) {
 							.Some(r) => r
 							.None => DenyReason.Refused
@@ -157,7 +171,9 @@ def ClientCore {
 						match pkt {
 							.Payload{ header: h; records: r } => {
 								_ = r
-								if h.connId != self.connId { return }
+								if h.connId != self.connId {
+									return
+								}
 								let delivered = peerPtr.OnPacket(pkt, nowMs)
 								var i: I64 = 0
 								for i < delivered.Len() {
@@ -166,7 +182,9 @@ def ClientCore {
 								}
 							}
 							.KeepAlive{ header: h } => {
-								if h.connId != self.connId { return }
+								if h.connId != self.connId {
+									return
+								}
 								let delivered = peerPtr.OnPacket(pkt, nowMs)
 								var i: I64 = 0
 								for i < delivered.Len() {
@@ -175,7 +193,9 @@ def ClientCore {
 								}
 							}
 							.Disconnect{ header: h; reason } => {
-								if h.connId != self.connId { return }
+								if h.connId != self.connId {
+									return
+								}
 								let cid = self.connId
 								self.state = .Disconnected
 								self.events.Push(RudpEvent.Disconnected(cid, DisconnectReason.RemoteClose(reason)))
@@ -248,7 +268,9 @@ def ClientCore {
 	/// Sends a `DISCONNECT` (reason 1) if connected and marks the client disconnected.
 	pub fun Disconnect(var self, nowMs: I64) {
 		_ = nowMs
-		if self.state == .Disconnected { return }
+		if self.state == .Disconnected {
+			return
+		}
 		match self.peer {
 			.Some(peerPtr) => {
 				if self.state == .Connected {
@@ -272,7 +294,9 @@ def ClientCore {
 
 	/// Returns the negotiated connection id while connected, or `0` otherwise.
 	pub fun ConnId(self) -> U32 {
-		if self.state == .Connected { return self.connId }
+		if self.state == .Connected {
+			return self.connId
+		}
 		0 as U32
 	}
 
@@ -294,7 +318,9 @@ def ClientCore {
 
 	/// Returns connection statistics while connected, or `.None` otherwise.
 	pub fun Stats(self) -> ?ConnStats {
-		if self.state != .Connected { return .None }
+		if self.state != .Connected {
+			return .None
+		}
 		match self.peer {
 			.Some(peerPtr) => .Some(peerPtr.Stats())
 			.None => .None

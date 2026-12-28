@@ -204,7 +204,7 @@ def RudpOptions {
 		var h: U32 = 0x811C9DC5u32
 		var i: I64 = 0
 		for i < self.channels.Len() {
-			h = h ^ self.channels[i].ToByte() as U32
+			h = h ^ (self.channels[i].ToByte() as U32)
 			h = h * 0x01000193u32
 			i += 1
 		}

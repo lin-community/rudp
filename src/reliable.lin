@@ -104,7 +104,9 @@ def ReliableSender {
 	}
 
 	fun SlotDue(self, slot: I64, nowMs: I64, rtoMs: I64, maxRtoMs: I64) -> Bool {
-		if self.slotSent[slot] == 0 { return true }
+		if self.slotSent[slot] == 0 {
+			return true
+		}
 		let resend = self.slotResend[slot]
 		var wait = rtoMs
 		var n: I64 = 0
@@ -176,7 +178,9 @@ def ReliableSender {
 		}
 		for self.baseId != self.nextId {
 			let baseSlot = self.baseId as I64 % RELIABLE_RING
-			if self.used[baseSlot] != 0 { break }
+			if self.used[baseSlot] != 0 {
+				break
+			}
 			self.baseId = (self.baseId as I64 + 1 & 0xFFFF) as U16
 		}
 		self.RefillFromBacklog()
@@ -268,7 +272,9 @@ def UnorderedReceiver {
 	/// Returns `true` when `msgId` has not been seen in the ring; `false` for a duplicate.
 	pub fun Receive(var self, msgId: U16) -> Bool {
 		let slot = msgId as I64 % UNORDERED_RING
-		if self.used[slot] != 0 && self.ids[slot] == msgId { return false }
+		if self.used[slot] != 0 && self.ids[slot] == msgId {
+			return false
+		}
 		self.used[slot] = 1 as U8
 		self.ids[slot] = msgId
 		true

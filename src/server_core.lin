@@ -112,8 +112,10 @@ def ServerCore {
 	fun AllocConnId(var self) -> U32 {
 		for {
 			let raw = self.rng.NextU64()
-			let cid = (raw & 0xFFFFFFFF as U64) as U32
-			if cid != 0 as U32 && !self.peers.Has(cid) { return cid }
+			let cid = (raw & (0xFFFFFFFF as U64)) as U32
+			if cid != 0 as U32 && !self.peers.Has(cid) {
+				return cid
+			}
 		}
 		0 as U32
 	}

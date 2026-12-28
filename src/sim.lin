@@ -47,11 +47,17 @@ def LinkSim {
 	pub fun Push(var self, d: Datagram, nowMs: I64) {
 		// Fixed draw order: loss roll, original latency, duplicate roll, duplicate latency.
 		let lossRoll = self.rng.NextRange(0, 100)
-		let jitter = if self.opts.jitterMs > 0 { self.opts.jitterMs } else { 0 }
+		let jitter = if self.opts.jitterMs > 0 {
+			self.opts.jitterMs
+		} else {
+			0
+		}
 		let latency1 = self.opts.minLatencyMs + self.rng.NextRange(0, jitter + 1)
 		let dupRoll = self.rng.NextRange(0, 100)
 		let latency2 = self.opts.minLatencyMs + self.rng.NextRange(0, jitter + 1)
-		if lossRoll < self.opts.lossPercent { return }
+		if lossRoll < self.opts.lossPercent {
+			return
+		}
 		self.pending.Push(SimEntry{ deliverAt: nowMs + latency1; order: self.nextOrder; datagram: d })
 		self.nextOrder += 1
 		if dupRoll < self.opts.duplicatePercent {
@@ -81,7 +87,8 @@ def LinkSim {
 		for k < due.Len() {
 			let cur = due[k]
 			var j = k - 1
-			for j >= 0 && (due[j].deliverAt > cur.deliverAt || due[j].deliverAt == cur.deliverAt && due[j].order > cur.order) {
+			for j >= 0 &&
+					(due[j].deliverAt > cur.deliverAt || (due[j].deliverAt == cur.deliverAt && due[j].order > cur.order)) {
 				due.Set(j + 1, due[j])
 				j -= 1
 			}

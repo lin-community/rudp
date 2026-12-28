@@ -116,12 +116,20 @@ def Peer {
 			return .Err(RudpError.New(.TooLarge, "message exceeds max size of " + self.opts.MaxMessageBytes().ToString() + " bytes"))
 		}
 		let kind = self.opts.channels[channel]
-		if kind.IsReliable() { return self.senders[channel].Enqueue(data) }
+		if kind.IsReliable() {
+			return self.senders[channel].Enqueue(data)
+		}
 		self.unreliableQueue.Push(PeerUnreliable{ channel: channel; data: WireCopyBytes(data) })
 		.Ok(.())
 	}
 
-	fun HandleConnected(var self, h: ConnHeader, records: List[MessageRecord], hasRecords: Bool, nowMs: I64) -> List[struct(I64, List[U8])] {
+	fun HandleConnected(
+		var self,
+		h: ConnHeader,
+		records: List[MessageRecord],
+		hasRecords: Bool,
+		nowMs: I64,
+	) -> List[struct(I64, List[U8])] {
 		let out: List[struct(I64, List[U8])] = []
 		if !self.bucket.TryTake(nowMs) {
 			self.stats.droppedRateLimited += 1
@@ -272,8 +280,16 @@ def Peer {
 		}
 		var idx: I64 = 0
 		let totalCandidates = candidates.Len()
-		let packetCap = if totalCandidates < maxPackets { totalCandidates } else { maxPackets }
-		let packets: List[List[U8]] = if packetCap > 0 { List[List[U8]].WithCapacity(packetCap) } else { List[List[U8]].New() }
+		let packetCap = if totalCandidates < maxPackets {
+			totalCandidates
+		} else {
+			maxPackets
+		}
+		let packets: List[List[U8]] = if packetCap > 0 {
+			List[List[U8]].WithCapacity(packetCap)
+		} else {
+			List[List[U8]].New()
+		}
 		for packets.Len() < maxPackets && idx < totalCandidates {
 			let startIdx = idx
 			var pktSize: I64 = 17
@@ -282,7 +298,9 @@ def Peer {
 			for idx < totalCandidates && recCount < maxRecords {
 				let cand = candidates[idx]
 				let recSize = 1 + (if cand.reliable { 2 } else { 0 }) + 2 + cand.record.data.Len()
-				if pktSize + recSize > maxBytes { break }
+				if pktSize + recSize > maxBytes {
+					break
+				}
 				recCount += 1
 				if cand.reliable {
 					relCount += 1
@@ -290,9 +308,15 @@ def Peer {
 				pktSize += recSize
 				idx += 1
 			}
-			if recCount == 0 { break }
+			if recCount == 0 {
+				break
+			}
 			let pktRecords: List[MessageRecord] = List[MessageRecord].WithCapacity(recCount)
-			let pktRefs: List[ReliableRef] = if relCount > 0 { List[ReliableRef].WithCapacity(relCount) } else { List[ReliableRef].New() }
+			let pktRefs: List[ReliableRef] = if relCount > 0 {
+				List[ReliableRef].WithCapacity(relCount)
+			} else {
+				List[ReliableRef].New()
+			}
 			var bi = startIdx
 			for bi < idx {
 				let cand = candidates[bi]
@@ -311,7 +335,10 @@ def Peer {
 				ackBits: self.win.AckBits()
 				hasAck: self.win.HasAny()
 			}
-			match EncodePacket(WirePacket.Payload{ protocolId: self.opts.protocolId; header: h; records: pktRecords }, self.opts.channels) {
+			match EncodePacket(
+				WirePacket.Payload{ protocolId: self.opts.protocolId; header: h; records: pktRecords },
+				self.opts.channels,
+			) {
 				.Ok(wire) => {
 					packets.Push(wire)
 					var ri: I64 = 0
@@ -387,7 +414,10 @@ def Peer {
 			hasAck: self.win.HasAny()
 		}
 		let noRefs: List[ReliableRef] = []
-		match EncodePacket(WirePacket.Disconnect{ protocolId: self.opts.protocolId; header: h; reason: reason }, self.opts.channels) {
+		match EncodePacket(
+			WirePacket.Disconnect{ protocolId: self.opts.protocolId; header: h; reason: reason },
+			self.opts.channels,
+		) {
 			.Ok(wire) => {
 				self.sent.RecordOwned(seq, 0, noRefs)
 				self.stats.packetsSent += 1

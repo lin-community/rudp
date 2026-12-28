@@ -21,14 +21,14 @@ fun MakeSecret() -> List[U8] {
 }
 
 fun WriteU16BE(buf: List[U8], v: U16) {
-	buf.Push((v as U64 >> 8 as U64 & 0xFF as U64) as U8)
-	buf.Push((v as U64 & 0xFF as U64) as U8)
+	buf.Push((((v as U64) >> (8 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v as U64) & (0xFF as U64)) as U8)
 }
 
 fun ReadU16BE(buf: List[U8], off: I64) -> U16 {
 	let hi = buf[off] as U64
 	let lo = buf[off + 1] as U64
-	(hi << 8 as U64 | lo) as U16
+	((hi << (8 as U64)) | lo) as U16
 }
 
 fun EncodeSnapshot(x: F64, y: F64, yawRad: F64) -> List[U8] {
@@ -167,6 +167,9 @@ pub fun Main() -> I64 {
 		tick += 1
 	}
 
-	Println("connected=" + connected.ToString() + " reliable=" + serverGotReliable.ToString() + " snapshots=" + serverGotSnapshots.ToString() + " lastPos=(" + (lastX as I64).ToString() + "," + (lastY as I64).ToString() + ")" + " lastYawMilli=" + ((lastYaw * 1000.0) as I64).ToString())
+	Println("connected=" + connected.ToString() + " reliable=" + serverGotReliable.ToString() +
+		" snapshots=" + serverGotSnapshots.ToString() + " lastPos=(" + (lastX as I64).ToString() +
+		"," + (lastY as I64).ToString() + ")" + " lastYawMilli=" +
+		((lastYaw * 1000.0) as I64).ToString())
 	0
 }

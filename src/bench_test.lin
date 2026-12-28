@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import bytes
 import std.testing
 
 fun BenchTestPayload100(fill: I64) -> List[U8] {
@@ -31,12 +30,12 @@ fun BenchWireEncodePayload10x100B(b: ^testing.Bench) {
 	}
 	let pkt = WirePacket.Payload{ protocolId: opts.protocolId; header: h; records: recs }
 	b.SetBytes(1000)
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodePacket(pkt, opts.channels) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -61,13 +60,13 @@ fun BenchWireDecodePayload10x100B(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(1000)
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodePacket(wire, opts.channels) {
 			.Ok(.Payload{ records: rs }) => b.Keep(rs.Len())
 			.Ok(_) => {}
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -84,12 +83,12 @@ fun BenchPeerBuildOutgoing64Reliable(b: ^testing.Bench) {
 	}
 	let clock: List[I64] = [0]
 	b.SetBytes(6400)
-	b.Iter(() => {
+	b.Iter { =>
 		let now = clock[0]
 		clock.Set(0, now + 3000)
 		let pkts = peer.BuildOutgoing(now)
 		b.Keep(pkts.Len())
-	})
+	}
 }
 
 fun BenchCoreRoundTripRun() -> I64 {
@@ -104,10 +103,12 @@ fun BenchCoreRoundTripRun() -> I64 {
 	}
 	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
 	link.Connect()
-	if link.client.State() != .Connected { return 0 }
+	if link.client.State() != .Connected {
+		return 0
+	}
 	var i: I64 = 0
 	for i < 1000 {
-		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		let d: List[U8] = [((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8]
 		match link.client.Send(0, d) {
 			.Ok(_) => {}
 			.Err(_) => return 0
@@ -139,8 +140,8 @@ fun BenchCoreRoundTripRun() -> I64 {
 @Bench
 fun BenchCoreRoundTrip1000Msgs(b: ^testing.Bench) {
 	b.SetBytes(2000)
-	b.Iter(() => {
+	b.Iter { =>
 		let n = BenchCoreRoundTripRun()
 		b.Keep(n)
-	})
+	}
 }

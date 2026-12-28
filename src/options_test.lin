@@ -49,7 +49,10 @@ fun OptionsTestExpectInvalid(t: ^testing.Test, opts: RudpOptions, field: String)
 				.InvalidConfig => {}
 				_ => t.Fail("expected InvalidConfig for field " + field)
 			}
-			t.Assert(e.message.Contains(field), "error message for " + field + " should name the field, got: " + e.message)
+			t.Assert(
+				e.message.Contains(field),
+				"error message for " + field + " should name the field, got: " + e.message,
+			)
 			t.Equal(e.ToString(), "rudp: " + e.message)
 		}
 	}
@@ -62,7 +65,11 @@ fun TestValidateRejects(t: ^testing.Test) {
 	o.channels = []
 	OptionsTestExpectInvalid(t, o, "channels")
 	o = base
-	o.channels = [.Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable]
+	o.channels = [
+		.Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable,
+		.Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable, .Unreliable,
+		.Unreliable, .Unreliable, .Unreliable,
+	]
 	OptionsTestExpectInvalid(t, o, "channels")
 	o = base
 	o.maxDatagramBytes = 575

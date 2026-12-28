@@ -8,8 +8,10 @@ const TWO_PI: F64 = 6.283185307179586
 ///
 /// Returns `0` when `bits` is outside `[1, 32]` or `max <= min`; `v` is clamped first.
 pub fun QuantizeRange(v: F64, min: F64, max: F64, bits: I64) -> U32 {
-	if bits < 1 || bits > 32 || max <= min { return 0 as U32 }
-	let maxQ = ((1 as U64 << bits as U64) - 1 as U64) as I64
+	if bits < 1 || bits > 32 || max <= min {
+		return 0 as U32
+	}
+	let maxQ = (((1 as U64) << (bits as U64)) - 1 as U64) as I64
 	var vc = v
 	if vc < min {
 		vc = min
@@ -33,8 +35,10 @@ pub fun QuantizeRange(v: F64, min: F64, max: F64, bits: I64) -> U32 {
 ///
 /// Returns `0.0` when `bits` is outside `[1, 32]` or `max <= min`; `q` is clamped.
 pub fun DequantizeRange(q: U32, min: F64, max: F64, bits: I64) -> F64 {
-	if bits < 1 || bits > 32 || max <= min { return 0.0 }
-	let maxQ = ((1 as U64 << bits as U64) - 1 as U64) as I64
+	if bits < 1 || bits > 32 || max <= min {
+		return 0.0
+	}
+	let maxQ = (((1 as U64) << (bits as U64)) - 1 as U64) as I64
 	var qc = q as I64
 	if qc < 0 {
 		qc = 0
@@ -49,7 +53,9 @@ pub fun DequantizeRange(q: U32, min: F64, max: F64, bits: I64) -> F64 {
 ///
 /// Returns `0` when `bits` is outside `[1, 32]`.
 pub fun QuantizeAngle(radians: F64, bits: I64) -> U32 {
-	if bits < 1 || bits > 32 { return 0 as U32 }
+	if bits < 1 || bits > 32 {
+		return 0 as U32
+	}
 	var r = radians - math.Floor(radians / TWO_PI) * TWO_PI
 	if r < 0.0 {
 		r = r + TWO_PI
@@ -58,8 +64,10 @@ pub fun QuantizeAngle(radians: F64, bits: I64) -> U32 {
 		r = 0.0
 	}
 	let q = QuantizeRange(r, 0.0, TWO_PI, bits)
-	let maxQ = ((1 as U64 << bits as U64) - 1 as U64 & 0xFFFFFFFF as U64) as U32
-	if q >= maxQ { return 0 as U32 }
+	let maxQ = (((1 as U64) << (bits as U64)) - 1 as U64 & (0xFFFFFFFF as U64)) as U32
+	if q >= maxQ {
+		return 0 as U32
+	}
 	q
 }
 

@@ -165,7 +165,9 @@ fun CoreTestEventMessage(ev: RudpEvent) -> Bool {
 fun CoreTestEventIsRemoteClose(ev: RudpEvent, connId: U32, reason: U8) -> Bool {
 	match ev {
 		.Disconnected(id, r) => {
-			if id != connId { return false }
+			if id != connId {
+				return false
+			}
 			match r {
 				.RemoteClose(b) => b == reason
 				_ => false
@@ -178,7 +180,9 @@ fun CoreTestEventIsRemoteClose(ev: RudpEvent, connId: U32, reason: U8) -> Bool {
 fun CoreTestEventIsTimeout(ev: RudpEvent, connId: U32) -> Bool {
 	match ev {
 		.Disconnected(id, r) => {
-			if id != connId { return false }
+			if id != connId {
+				return false
+			}
 			match r {
 				.Timeout => true
 				_ => false
@@ -204,7 +208,9 @@ fun CoreTestEventIsConnectTimeout(ev: RudpEvent) -> Bool {
 fun CoreTestEventIsLocalClose(ev: RudpEvent, connId: U32) -> Bool {
 	match ev {
 		.Disconnected(id, r) => {
-			if id != connId { return false }
+			if id != connId {
+				return false
+			}
 			match r {
 				.LocalClose => true
 				_ => false
@@ -260,7 +266,7 @@ fun TestReliableUnderLoss(t: ^testing.Test) {
 	t.Assert(link.client.State() == .Connected, "client should connect under loss")
 	var i: I64 = 0
 	for i < 1000 {
-		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		let d: List[U8] = [((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8]
 		match link.client.Send(0, d) {
 			.Ok(_) => {}
 			.Err(e) => t.Fail("send failed: " + e.ToString())
@@ -274,13 +280,13 @@ fun TestReliableUnderLoss(t: ^testing.Test) {
 		ticks += 1
 	}
 	// Collect all server Message events on channel 0.
-	var got: List[I64] = []
+	let got: List[I64] = []
 	var e: I64 = 0
 	for e < link.serverEvents.Len() {
 		match link.serverEvents[e] {
 			.Message(_, ch, data) => {
 				if ch == 0 && data.Len() == 2 {
-					let v = data[0] as I64 << 8 | data[1] as I64
+					let v = ((data[0] as I64) << 8) | (data[1] as I64)
 					got.Push(v)
 				}
 			}
@@ -315,7 +321,7 @@ fun TestReliableUnorderedUnderLoss(t: ^testing.Test) {
 	t.Assert(link.client.State() == .Connected, "client should connect")
 	var i: I64 = 0
 	for i < 1000 {
-		let d: List[U8] = [(i >> 8 & 0xFF) as U8, (i & 0xFF) as U8]
+		let d: List[U8] = [((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8]
 		match link.client.Send(2, d) {
 			.Ok(_) => {}
 			.Err(e) => t.Fail("send failed: " + e.ToString())
@@ -338,7 +344,7 @@ fun TestReliableUnorderedUnderLoss(t: ^testing.Test) {
 			match link.serverEvents[e] {
 				.Message(_, ch, data) => {
 					if ch == 2 && data.Len() == 2 {
-						let v = data[0] as I64 << 8 | data[1] as I64
+						let v = ((data[0] as I64) << 8) | (data[1] as I64)
 						if v >= 0 && v < 1000 {
 							seen.Set(v, 1 as U8)
 							count += 1
@@ -380,7 +386,7 @@ fun TestUnreliableSequencedDropsOld(t: ^testing.Test) {
 	var ticks: I64 = 0
 	for ticks < 400 {
 		if sent < 200 && ticks >= 0 {
-			let d: List[U8] = [(sent >> 8 & 0xFF) as U8, (sent & 0xFF) as U8]
+			let d: List[U8] = [((sent >> 8) & 0xFF) as U8, (sent & 0xFF) as U8]
 			match link.client.Send(0, d) {
 				.Ok(_) => {}
 				.Err(e) => t.Fail("send failed: " + e.ToString())
@@ -390,13 +396,13 @@ fun TestUnreliableSequencedDropsOld(t: ^testing.Test) {
 		link.Step(10)
 		ticks += 1
 	}
-	var got: List[I64] = []
+	let got: List[I64] = []
 	var e: I64 = 0
 	for e < link.serverEvents.Len() {
 		match link.serverEvents[e] {
 			.Message(_, ch, data) => {
 				if ch == 0 && data.Len() == 2 {
-					let v = data[0] as I64 << 8 | data[1] as I64
+					let v = ((data[0] as I64) << 8) | (data[1] as I64)
 					got.Push(v)
 				}
 			}

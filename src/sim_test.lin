@@ -5,7 +5,7 @@ import std.rand
 import std.testing
 
 fun SimTestDatagram(i: I64) -> Datagram {
-	let data: List[U8] = [(i & 0xFF) as U8, (i >> 8 & 0xFF) as U8]
+	let data: List[U8] = [(i & 0xFF) as U8, ((i >> 8) & 0xFF) as U8]
 	Datagram{ host: "127.0.0.1"; port: 9000; data: data }
 }
 
@@ -121,7 +121,7 @@ fun TestLinkSimReorder(t: ^testing.Test) {
 	for k < got.Len() {
 		let lo = got[k].data[0] as I64
 		let hi = got[k].data[1] as I64
-		let id = lo | hi << 8
+		let id = lo | (hi << 8)
 		if k > 0 && id < prev {
 			sawReorder = true
 		}
