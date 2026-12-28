@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.21.0"
+  LIN_VERSION: "stable"
 
 jobs:
   check:
