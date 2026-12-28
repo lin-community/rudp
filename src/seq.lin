@@ -1,6 +1,7 @@
 //! Sequence-number arithmetic, receive windows, sent-packet ring, and RTT/RTO estimation.
 
 /// Returns `true` when 16-bit sequence `a` is newer than `b` under serial-number wrap comparison.
+@NoGC
 pub fun SeqGreater(a: U16, b: U16) -> Bool {
 	let ai = a as I64
 	let bi = b as I64
@@ -152,18 +153,36 @@ def SentRing {
 		self.refs[slot] = refs
 	}
 
+	/// Records a sent packet carrying no reliable message refs without allocating a list.
+	fun RecordEmpty(var self, seq: U16, sentMs: I64) {
+		let slot = seq as I64 % 1024
+		self.valid[slot] = 1 as U8
+		self.seqs[slot] = seq
+		self.sentTimes[slot] = sentMs
+		self.ackedFlags[slot] = 0 as U8
+		self.refs[slot] = self.emptyRefs
+	}
+
+	@NoGC
 	fun CanConfirm(self, s: U16) -> Bool {
 		let slot = s as I64 % 1024
 		self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8
 	}
 
-	fun ConfirmCandidate(var self, s: U16, out: List[SentPacketInfo]) {
+	fun ConfirmInto(var self, s: U16, var outOpt: ?List[SentPacketInfo]) -> ?List[SentPacketInfo] {
 		let slot = s as I64 % 1024
 		if self.CanConfirm(s) {
 			self.ackedFlags[slot] = 1 as U8
-			// Transfer ownership of the stored refs list to the caller and leave an empty slot.
 			let refs = self.refs[slot]
 			self.refs[slot] = self.emptyRefs
+			let out = match outOpt {
+				.Some(existing) => existing
+				.None => {
+					let created = List[SentPacketInfo].WithCapacity(4)
+					outOpt = .Some(created)
+					created
+				}
+			}
 			out.Push(SentPacketInfo{
 				seq: s
 				sentMs: self.sentTimes[slot]
@@ -171,41 +190,27 @@ def SentRing {
 				reliableRefs: refs
 			})
 		}
+		outOpt
 	}
 
-	/// Processes an `ack`/`ackBits` pair, returning each newly acknowledged packet once.
+	/// Processes an `ack`/`ackBits` pair in a single pass, returning each newly acknowledged packet once.
 	pub fun ProcessAck(var self, ack: U16, ackBits: U32) -> List[SentPacketInfo] {
-		var confirmable: I64 = 0
-		if self.CanConfirm(ack) {
-			confirmable += 1
-		}
+		var outOpt: ?List[SentPacketInfo] = .None
+		outOpt = self.ConfirmInto(ack, var outOpt)
+		var bits = ackBits
 		var i: I64 = 0
-		for i < 32 {
-			let bit = (1 as U32) << (i as U32)
-			if (ackBits & bit) != 0 as U32 {
-				let s = ((ack as I64 - 1 - i + 131072) % 65536) as U16
-				if self.CanConfirm(s) {
-					confirmable += 1
-				}
+		for bits != 0u32 {
+			if (bits & 1u32) != 0u32 {
+				let s = (ack as I64 - 1 - i + 131072 & 0xFFFF) as U16
+				outOpt = self.ConfirmInto(s, var outOpt)
 			}
+			bits = bits >> 1u32
 			i += 1
 		}
-		if confirmable == 0 {
-			let empty: List[SentPacketInfo] = []
-			return empty
+		match outOpt {
+			.Some(out) => out
+			.None => List[SentPacketInfo].New()
 		}
-		let out: List[SentPacketInfo] = List[SentPacketInfo].WithCapacity(confirmable)
-		self.ConfirmCandidate(ack, out)
-		i = 0
-		for i < 32 {
-			let bit = (1 as U32) << (i as U32)
-			if (ackBits & bit) != 0 as U32 {
-				let s = ((ack as I64 - 1 - i + 131072) % 65536) as U16
-				self.ConfirmCandidate(s, out)
-			}
-			i += 1
-		}
-		out
 	}
 }
 

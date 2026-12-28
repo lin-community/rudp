@@ -167,7 +167,7 @@ fun WirePadZero(dst: List[U8], totalLen: I64) {
 
 fun WireAppendHeader(dst: List[U8], protocolId: U32, pktType: U8, h: ConnHeader) {
 	WirePushU32(dst, protocolId)
-	let typeByte = pktType | (if h.hasAck { WIRE_ACK_FLAG } else { 0 as U8 })
+	let typeByte = pktType | (if h.hasAck { WIRE_ACK_FLAG } else { 0u8 })
 	dst.Push(typeByte)
 	WirePushU32(dst, h.connId)
 	WirePushU16(dst, h.seq)
@@ -417,13 +417,13 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 			let kind = channels[channel]
 			var msgId: U16 = 0 as U16
 			if kind.IsReliable() {
-				if pos + 2 > n {
+				if n - pos < 2 {
 					return .Err(WireMalformed("payload record msgId truncated"))
 				}
 				msgId = WireReadU16(buf, pos)
 				pos += 2
 			}
-			if pos + 2 > n {
+			if n - pos < 2 {
 				return .Err(WireMalformed("payload record length truncated"))
 			}
 			let dlen = WireReadU16(buf, pos) as I64

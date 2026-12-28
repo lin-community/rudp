@@ -169,19 +169,15 @@ def Peer {
 		if hasRecords {
 			let chanCount = self.opts.channels.Len()
 			out.Reserve(records.Len())
-			let decided: List[U8] = List[U8].WithCapacity(chanCount)
-			let hidden: List[U8] = List[U8].WithCapacity(chanCount)
-			var ci: I64 = 0
-			for ci < chanCount {
-				decided.Push(0 as U8)
-				hidden.Push(0 as U8)
-				ci += 1
-			}
+			// Stack arrays avoid 2 heap allocations per packet for standard <= 64-channel configs.
+			var decidedArr: Array[U8, 64] = Array.Zero()
+			var hiddenArr: Array[U8, 64] = Array.Zero()
 			var i: I64 = 0
-			for i < records.Len() {
+			let recLen = records.Len()
+			for i < recLen {
 				let rec = records[i]
 				let ch = rec.channel
-				if ch >= 0 && ch < self.opts.channels.Len() {
+				if ch >= 0 && ch < chanCount {
 					let kind = self.opts.channels[ch]
 					match kind {
 						.Unreliable => {
@@ -189,24 +185,26 @@ def Peer {
 							self.stats.messagesDelivered += 1
 						}
 						.UnreliableSequenced => {
-							if decided[ch] == 0 as U8 {
-								let ok = self.sequenced[ch].Accept(h.seq)
-								decided.Set(ch, 1 as U8)
-								hidden.Set(ch, if ok { 0 as U8 } else { 1 as U8 })
-							}
-							if hidden[ch] == 0 as U8 {
-								out.Push(.(ch, rec.data))
-								self.stats.messagesDelivered += 1
+							if ch < 64 {
+								if decidedArr[ch] == 0u8 {
+									let ok = self.sequenced[ch].Accept(h.seq)
+									decidedArr[ch] = 1u8
+									hiddenArr[ch] = if ok { 0u8 } else { 1u8 }
+								}
+								if hiddenArr[ch] == 0u8 {
+									out.Push(.(ch, rec.data))
+									self.stats.messagesDelivered += 1
+								}
+							} else {
+								if self.sequenced[ch].Accept(h.seq) {
+									out.Push(.(ch, rec.data))
+									self.stats.messagesDelivered += 1
+								}
 							}
 						}
 						.ReliableOrdered => {
-							let delivered = self.ordered[ch].Receive(rec.msgId, rec.data)
-							var di: I64 = 0
-							for di < delivered.Len() {
-								out.Push(.(ch, delivered[di]))
-								self.stats.messagesDelivered += 1
-								di += 1
-							}
+							let delivered = self.ordered[ch].ReceiveInto(rec.msgId, rec.data, ch, out)
+							self.stats.messagesDelivered += delivered
 						}
 						.ReliableUnordered => {
 							if self.unordered[ch].Receive(rec.msgId) {
@@ -240,22 +238,13 @@ def Peer {
 
 	/// Builds all packet byte buffers this peer should send this tick.
 	pub fun BuildOutgoing(var self, nowMs: I64) -> List[List[U8]] {
-		let candidates: List[PeerCandidate] = []
+		let candidates: List[PeerCandidate] = List[PeerCandidate].WithCapacity(16)
 		let rto = self.rtt.RtoMs()
 		var ch: I64 = 0
-		for ch < self.opts.channels.Len() {
+		let chanCount = self.opts.channels.Len()
+		for ch < chanCount {
 			if self.opts.channels[ch].IsReliable() {
-				let due = self.senders[ch].Due(nowMs, rto, self.opts.maxRtoMs)
-				if due.Len() > 0 {
-					candidates.Reserve(due.Len())
-				}
-				var i: I64 = 0
-				for i < due.Len() {
-					var rec = due[i]
-					rec.channel = ch
-					candidates.Push(PeerCandidate{ reliable: true; record: rec })
-					i += 1
-				}
+				self.senders[ch].CollectDueInto(ch, nowMs, rto, self.opts.maxRtoMs, candidates)
 			}
 			ch += 1
 		}
@@ -385,11 +374,10 @@ def Peer {
 				ackBits: self.win.AckBits()
 				hasAck: self.win.HasAny()
 			}
-			let noRefs: List[ReliableRef] = []
 			match EncodePacket(WirePacket.KeepAlive{ protocolId: self.opts.protocolId; header: h }, self.opts.channels) {
 				.Ok(wire) => {
 					packets.Push(wire)
-					self.sent.RecordOwned(seq, nowMs, noRefs)
+					self.sent.RecordEmpty(seq, nowMs)
 					self.stats.packetsSent += 1
 				}
 				.Err(_) => {}
