@@ -1,14 +1,21 @@
 # rudp
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的可靠 UDP 会话层，面向实时游戏、遥测与协同同步场景：包含无状态 Cookie 握手、包确认（ACK）、四种投递通道、RTT/RTO 估算、保活与超时检测、令牌桶限速、量化辅助工具以及确定性网络链路模拟器。
 
 ## 安装
+
+```toml
+[dependencies]
+"lin-community/rudp" = "0.1.8"
+```
 
 ```bash
 lin add lin-community/rudp
 ```
 
-运行期依赖为 `lin-community/bytes` 与 `lin-community/hmac`（均为注册表依赖，不含本地 path 依赖）。兼容的最低 Lin 版本与依赖约束见 `lin.toml`。
+要求 Lin `>=0.22.0`。唯一运行期依赖为 `lin-community/bytes >=0.3.1`（HMAC-SHA256 已迁移至标准库 `std.crypto`，不含本地 path 依赖）。`0.1.8` 新增单遍 `CollectDueInto`/`ProcessAck`、零分配 `ReceiveInto`、栈上通道标志与无溢出减法边界校验优化。
 
 ## 快速开始
 

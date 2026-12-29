@@ -1,14 +1,21 @@
 # rudp
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin reliable UDP session layer for real-time games, telemetry, and collaborative sync: stateless-cookie handshake, packet ACKs, four delivery channels, RTT/RTO, keepalive/timeout, token-bucket rate limiting, quantization helpers, and a deterministic link simulator.
 
 ## Installation
+
+```toml
+[dependencies]
+"lin-community/rudp" = "0.1.8"
+```
 
 ```bash
 lin add lin-community/rudp
 ```
 
-Requires Lin `>=0.20.0` (adapted to `std.net` v2 IPv4/IPv6 sockets). Runtime dependencies are `lin-community/bytes ^0.3.1` and `lin-community/hmac ^0.1.4` (registry only, no path dependencies).
+Requires Lin `>=0.22.0` (adapted to `std.net` v2 IPv4/IPv6 sockets). The only runtime dependency is `lin-community/bytes >=0.3.1` (HMAC-SHA256 uses `std.crypto`; registry only, no path dependencies). Recent `0.1.8` optimizations include single-pass `CollectDueInto`/`ProcessAck`, zero-alloc `ReceiveInto`, stack channel flags, and subtraction-form wire bounds.
 
 ## Quick Start
 
@@ -203,7 +210,7 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 
 ## Performance
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2 | aarch64-macos`:
+Measured historically with `lin bench . --samples 5 --time 200ms` (baseline recorded on `aarch64-macos`; package now requires Lin `>=0.22.0`):
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
