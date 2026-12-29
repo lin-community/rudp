@@ -8,7 +8,7 @@ Pure-Lin reliable UDP session layer for real-time games, telemetry, and collabor
 
 ```toml
 [dependencies]
-"lin-community/rudp" = "0.1.8"
+"lin-community/rudp" = "0.1.10"
 ```
 
 ```bash
@@ -210,14 +210,14 @@ Low-level codec types/functions (`WirePacket`, `MessageRecord`, `ConnHeader`, `E
 
 ## Performance
 
-Measured historically with `lin bench . --samples 5 --time 200ms` (baseline recorded on `aarch64-macos`; package now requires Lin `>=0.22.0`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`):
 
-| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchWireEncodePayload10x100B` | 5.8 us | 16.4% | 6.0 us | 163.9 MB/s | 1.3 KB | 2 |
-| `BenchWireDecodePayload10x100B` | 15.7 us | 3.7% | 15.9 us | 60.7 MB/s | 3.1 KB | 22 |
-| `BenchPeerBuildOutgoing64Reliable` | 248.3 us | 7.4% | 260.3 us | 24.6 MB/s | 14.7 KB | 42 |
-| `BenchCoreRoundTrip1000Msgs` | 17.2 ms | 7.4% | 19.6 ms | 0.1 MB/s | 682.9 KB | 8828 |
+| Benchmark | `0.1.9` | `0.1.10` | Speedup | Throughput (`0.1.10`) | B/op / allocs (`0.1.10`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchPeerBuildOutgoing64Reliable` | `34.0 us` (`14.6 KB / 42a`) | `11.9 us` | **2.86x** | `512.3 MB/s` | `11.1 KB / 30a` |
+| `BenchCoreRoundTrip1000Msgs` | `2.0 ms` (`614.0 KB / 6726a`) | `950.2 us` | **2.10x** | `2.0 MB/s` | `564.7 KB / 6504a` |
+| `BenchWireEncodePayload10x100B` | `1.3 us` (`713.3 MB/s`) | `1.0 us` | **1.30x** | `934.0 MB/s` | `1.3 KB / 2a` |
+| `BenchWireDecodePayload10x100B` | `2.8 us` (`3.1 KB / 22a`) | `2.7 us` | **1.04x** | `352.3 MB/s` | `2.0 KB / 22a` |
 
 The UDP drivers reuse a single preallocated 65535-byte receive buffer per socket and send `List[U8]` payloads via `Slice[U8]` without String intermediate copies.
 

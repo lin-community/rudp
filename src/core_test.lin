@@ -579,3 +579,66 @@ fun TestEventOrdering(t: ^testing.Test) {
 	t.Assert(disconnectedIndex >= 0, "server must emit Disconnected")
 	t.Assert(disconnectedIndex > connectedIndex, "Disconnected after Connected")
 }
+
+@Test
+fun TestSpoofedHostPortRejectedAndStageBoundaryCoalescing(t: ^testing.Test) {
+	let opts = RudpOptions.Default()
+	let server = CoreTestMustServer(t, opts, 901 as U64)
+	let client = CoreTestMustClient(t, opts, "127.0.0.1", 9000, 902 as U64)
+	var link = CoreTestNewLink(server, client, CoreTestNoLossNet())
+	link.Connect()
+	t.Assert(link.client.State() == .Connected, "client must connect")
+	let cid = link.client.ConnId()
+
+	// Send a mix of tiny (<=24B, coalesced in 256B stage buffer), stage-flushing (>256B), and >24B payloads.
+	var i: I64 = 0
+	for i < 30 {
+		let len = if i % 5 == 0 { 40 } else { 12 }
+		let buf = List[U8].WithCapacity(len)
+		var j: I64 = 0
+		for j < len {
+			buf.Push((i + j & 0xFF) as U8)
+			j += 1
+		}
+		match link.client.Send(0, buf) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("send failed: " + e.ToString())
+		}
+		i += 1
+	}
+
+	var ticks: I64 = 0
+	var got: I64 = 0
+	for ticks < 100 && got < 30 {
+		let before = link.serverEvents.Len()
+		link.Step(10)
+		var e = before
+		for e < link.serverEvents.Len() {
+			if let .Message(_, ch, data) = link.serverEvents[e] {
+				let expectedLen = if got % 5 == 0 { 40 } else { 12 }
+				t.Equal(ch, 0)
+				t.Equal(data.Len(), expectedLen)
+				t.Equal(data[0], (got & 0xFF) as U8)
+				t.Equal(data[expectedLen - 1], (got + expectedLen - 1 & 0xFF) as U8)
+				got += 1
+			}
+			e += 1
+		}
+		ticks += 1
+	}
+	t.Equal(got, 30)
+
+	// Spoofed datagram with valid connId but wrong host/port MUST be dropped as droppedUnknownConn.
+	let spoofHdr = ConnHeader{
+		connId: cid
+		seq: 999 as U16
+		ack: 0 as U16
+		ackBits: 0 as U32
+		hasAck: false
+	}
+	let kaWire = EncodeKeepAliveWire(opts.protocolId, spoofHdr)
+	let beforeDrop = server.Stats().droppedUnknownConn
+	server.HandleDatagram("127.0.0.1", 55555, kaWire, 10000)
+	server.HandleDatagram("10.0.0.99", 9000, kaWire, 10000)
+	t.Equal(server.Stats().droppedUnknownConn, beforeDrop + 2)
+}

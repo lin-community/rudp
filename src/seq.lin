@@ -1,6 +1,9 @@
 //! Sequence-number arithmetic, receive windows, sent-packet ring, and RTT/RTO estimation.
 
+import core.bits
+
 /// Returns `true` when 16-bit sequence `a` is newer than `b` under serial-number wrap comparison.
+@Inline
 @NoGC
 pub fun SeqGreater(a: U16, b: U16) -> Bool {
 	let ai = a as I64
@@ -40,7 +43,7 @@ def ReceiveWindow {
 			return .Accept
 		}
 		if SeqGreater(seq, self.remoteSeq) {
-			let shift = (seq as I64 - self.remoteSeq as I64 + 65536) % 65536
+			let shift = seq as I64 - self.remoteSeq as I64 + 65536 & 0xFFFF
 			if shift <= 32 {
 				let widened = (self.bits as U64) << (shift as U64)
 				let marker = (1 as U64) << ((shift - 1) as U64)
@@ -54,7 +57,7 @@ def ReceiveWindow {
 		if seq == self.remoteSeq {
 			return .Duplicate
 		}
-		let d = (self.remoteSeq as I64 - seq as I64 + 65536) % 65536
+		let d = self.remoteSeq as I64 - seq as I64 + 65536 & 0xFFFF
 		if d <= 32 {
 			let mask = (1 as U32) << ((d - 1) as U32)
 			if (self.bits & mask) != 0 as U32 {
@@ -67,16 +70,19 @@ def ReceiveWindow {
 	}
 
 	/// Returns the newest observed sequence number (`0` if nothing observed).
+	@Inline
 	pub fun Ack(self) -> U16 {
 		self.remoteSeq
 	}
 
 	/// Returns the 32-bit history bitmap (bit `i` = received `remoteSeq - 1 - i`).
+	@Inline
 	pub fun AckBits(self) -> U32 {
 		self.bits
 	}
 
 	/// Returns whether any packet has been observed.
+	@Inline
 	pub fun HasAny(self) -> Bool {
 		self.hasAny
 	}
@@ -128,7 +134,7 @@ def SentRing {
 
 	/// Records metadata for a sent packet, overwriting any older occupant of the slot.
 	pub fun Record(var self, info: SentPacketInfo) {
-		let slot = info.seq as I64 % 1024
+		let slot = (info.seq as I64) & 1023
 		self.valid[slot] = 1 as U8
 		self.seqs[slot] = info.seq
 		self.sentTimes[slot] = info.sentMs
@@ -139,13 +145,13 @@ def SentRing {
 			copied.AppendAll(info.reliableRefs)
 			self.refs[slot] = copied
 		} else {
-			self.refs[slot] = []
+			self.refs[slot] = self.emptyRefs
 		}
 	}
 
 	/// Like `Record`, but takes ownership of `refs` without copying it.
 	fun RecordOwned(var self, seq: U16, sentMs: I64, refs: List[ReliableRef]) {
-		let slot = seq as I64 % 1024
+		let slot = (seq as I64) & 1023
 		self.valid[slot] = 1 as U8
 		self.seqs[slot] = seq
 		self.sentTimes[slot] = sentMs
@@ -155,7 +161,7 @@ def SentRing {
 
 	/// Records a sent packet carrying no reliable message refs without allocating a list.
 	fun RecordEmpty(var self, seq: U16, sentMs: I64) {
-		let slot = seq as I64 % 1024
+		let slot = (seq as I64) & 1023
 		self.valid[slot] = 1 as U8
 		self.seqs[slot] = seq
 		self.sentTimes[slot] = sentMs
@@ -163,15 +169,16 @@ def SentRing {
 		self.refs[slot] = self.emptyRefs
 	}
 
+	@Inline
 	@NoGC
 	fun CanConfirm(self, s: U16) -> Bool {
-		let slot = s as I64 % 1024
+		let slot = (s as I64) & 1023
 		self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8
 	}
 
 	fun ConfirmInto(var self, s: U16, var outOpt: ?List[SentPacketInfo]) -> ?List[SentPacketInfo] {
-		let slot = s as I64 % 1024
-		if self.CanConfirm(s) {
+		let slot = (s as I64) & 1023
+		if self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8 {
 			self.ackedFlags[slot] = 1 as U8
 			let refs = self.refs[slot]
 			self.refs[slot] = self.emptyRefs
@@ -193,19 +200,59 @@ def SentRing {
 		outOpt
 	}
 
+	fun ConfirmDirect(var self, s: U16, nowMs: I64, var rtt: RttEstimator, senders: List[^ReliableSender]) -> I64 {
+		let slot = (s as I64) & 1023
+		if self.valid[slot] == 1 as U8 && self.seqs[slot] == s && self.ackedFlags[slot] == 0 as U8 {
+			self.ackedFlags[slot] = 1 as U8
+			let refs = self.refs[slot]
+			self.refs[slot] = self.emptyRefs
+			rtt.AddSample(nowMs - self.sentTimes[slot])
+			let refSlice = refs.AsSlice()
+			let refLen = refSlice.Len()
+			let senderLen = senders.Len()
+			var ri: I64 = 0
+			for ri < refLen {
+				let ref = refSlice[ri]
+				if ref.channel >= 0 && ref.channel < senderLen {
+					senders[ref.channel].MarkAcked(ref.msgId)
+				}
+				ri += 1
+			}
+			return 1
+		}
+		0
+	}
+
+	/// Zero-allocation ACK processor used directly by `Peer.HandleConnected`.
+	fun ProcessAckDirect(
+		var self,
+		ack: U16,
+		ackBits: U32,
+		nowMs: I64,
+		var rtt: RttEstimator,
+		senders: List[^ReliableSender],
+	) -> I64 {
+		var ackedCount = self.ConfirmDirect(ack, nowMs, var rtt, senders)
+		var mask = ackBits
+		for mask != 0u32 {
+			let bit = bits.TrailingZeros32(mask) as I64
+			let s = (ack as I64 - 1 - bit + 131072 & 0xFFFF) as U16
+			ackedCount += self.ConfirmDirect(s, nowMs, var rtt, senders)
+			mask = mask & mask - 1u32
+		}
+		ackedCount
+	}
+
 	/// Processes an `ack`/`ackBits` pair in a single pass, returning each newly acknowledged packet once.
 	pub fun ProcessAck(var self, ack: U16, ackBits: U32) -> List[SentPacketInfo] {
 		var outOpt: ?List[SentPacketInfo] = .None
 		outOpt = self.ConfirmInto(ack, var outOpt)
-		var bits = ackBits
-		var i: I64 = 0
-		for bits != 0u32 {
-			if (bits & 1u32) != 0u32 {
-				let s = (ack as I64 - 1 - i + 131072 & 0xFFFF) as U16
-				outOpt = self.ConfirmInto(s, var outOpt)
-			}
-			bits = bits >> 1u32
-			i += 1
+		var mask = ackBits
+		for mask != 0u32 {
+			let bit = bits.TrailingZeros32(mask) as I64
+			let s = (ack as I64 - 1 - bit + 131072 & 0xFFFF) as U16
+			outOpt = self.ConfirmInto(s, var outOpt)
+			mask = mask & mask - 1u32
 		}
 		match outOpt {
 			.Some(out) => out

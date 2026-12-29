@@ -149,33 +149,19 @@ def Peer {
 		self.lastRecvMs = nowMs
 		self.stats.packetsRecv += 1
 		if h.hasAck {
-			let acked = self.sent.ProcessAck(h.ack, h.ackBits)
-			var ai: I64 = 0
-			for ai < acked.Len() {
-				let info = acked[ai]
-				self.stats.packetsAcked += 1
-				self.rtt.AddSample(nowMs - info.sentMs)
-				var ri: I64 = 0
-				for ri < info.reliableRefs.Len() {
-					let ref = info.reliableRefs[ri]
-					if ref.channel >= 0 && ref.channel < self.senders.Len() {
-						self.senders[ref.channel].MarkAcked(ref.msgId)
-					}
-					ri += 1
-				}
-				ai += 1
-			}
+			self.stats.packetsAcked += self.sent.ProcessAckDirect(h.ack, h.ackBits, nowMs, var self.rtt, self.senders)
 		}
 		if hasRecords {
 			let chanCount = self.opts.channels.Len()
-			out.Reserve(records.Len())
+			let recs = records.AsSlice()
+			let recLen = recs.Len()
+			out.Reserve(recLen)
 			// Stack arrays avoid 2 heap allocations per packet for standard <= 64-channel configs.
 			var decidedArr: Array[U8, 64] = Array.Zero()
 			var hiddenArr: Array[U8, 64] = Array.Zero()
 			var i: I64 = 0
-			let recLen = records.Len()
 			for i < recLen {
-				let rec = records[i]
+				let rec = recs[i]
 				let ch = rec.channel
 				if ch >= 0 && ch < chanCount {
 					let kind = self.opts.channels[ch]
@@ -221,6 +207,102 @@ def Peer {
 		out
 	}
 
+	fun HandleConnectedIntoEvents(
+		var self,
+		h: ConnHeader,
+		records: Slice[MessageRecord],
+		hasRecords: Bool,
+		nowMs: I64,
+		connId: U32,
+		events: List[RudpEvent],
+	) {
+		if !self.bucket.TryTake(nowMs) {
+			self.stats.droppedRateLimited += 1
+			return
+		}
+		match self.win.Observe(h.seq) {
+			.Duplicate => {
+				self.stats.droppedDuplicate += 1
+				return
+			}
+			.TooOld => {
+				self.stats.droppedStale += 1
+				return
+			}
+			.Accept => {}
+		}
+		self.lastRecvMs = nowMs
+		self.stats.packetsRecv += 1
+		if h.hasAck {
+			self.stats.packetsAcked += self.sent.ProcessAckDirect(h.ack, h.ackBits, nowMs, var self.rtt, self.senders)
+		}
+		if hasRecords {
+			let chanCount = self.opts.channels.Len()
+			let recLen = records.Len()
+			events.Reserve(recLen)
+			var decidedArr: Array[U8, 64] = Array.Zero()
+			var hiddenArr: Array[U8, 64] = Array.Zero()
+			var i: I64 = 0
+			for i < recLen {
+				let rec = records[i]
+				let ch = rec.channel
+				if ch >= 0 && ch < chanCount {
+					let kind = self.opts.channels[ch]
+					match kind {
+						.Unreliable => {
+							events.Push(RudpEvent.Message(connId, ch, rec.data))
+							self.stats.messagesDelivered += 1
+						}
+						.UnreliableSequenced => {
+							if ch < 64 {
+								if decidedArr[ch] == 0u8 {
+									let ok = self.sequenced[ch].Accept(h.seq)
+									decidedArr[ch] = 1u8
+									hiddenArr[ch] = if ok { 0u8 } else { 1u8 }
+								}
+								if hiddenArr[ch] == 0u8 {
+									events.Push(RudpEvent.Message(connId, ch, rec.data))
+									self.stats.messagesDelivered += 1
+								}
+							} else {
+								if self.sequenced[ch].Accept(h.seq) {
+									events.Push(RudpEvent.Message(connId, ch, rec.data))
+									self.stats.messagesDelivered += 1
+								}
+							}
+						}
+						.ReliableOrdered => {
+							let delivered = self.ordered[ch].ReceiveIntoEvents(rec.msgId, rec.data, connId, ch, events)
+							self.stats.messagesDelivered += delivered
+						}
+						.ReliableUnordered => {
+							if self.unordered[ch].Receive(rec.msgId) {
+								events.Push(RudpEvent.Message(connId, ch, rec.data))
+								self.stats.messagesDelivered += 1
+							}
+						}
+					}
+				}
+				i += 1
+			}
+			self.needAck = true
+		}
+	}
+
+	/// Processes one decoded connected packet directly into `events` without an intermediate list.
+	fun OnPacketInto(var self, p: WirePacket, nowMs: I64, connId: U32, events: List[RudpEvent]) {
+		match p {
+			.Payload{ header: h; records: rs } => {
+				self.HandleConnectedIntoEvents(h, rs.AsSlice(), true, nowMs, connId, events)
+			}
+			.KeepAlive{ header: h } => {
+				let empty: List[MessageRecord] = []
+				self.HandleConnectedIntoEvents(h, empty.AsSlice(), false, nowMs, connId, events)
+			}
+			_ => {}
+		}
+	}
+
 	/// Processes one decoded connected packet whose `connId` already matched this peer.
 	pub fun OnPacket(var self, p: WirePacket, nowMs: I64) -> List[struct(I64, List[U8])] {
 		match p {
@@ -236,85 +318,128 @@ def Peer {
 		}
 	}
 
-	/// Builds all packet byte buffers this peer should send this tick.
-	pub fun BuildOutgoing(var self, nowMs: I64) -> List[List[U8]] {
-		let candidates: List[PeerCandidate] = List[PeerCandidate].WithCapacity(16)
-		let rto = self.rtt.RtoMs()
-		var ch: I64 = 0
+	fun CollectCandidates(var self, nowMs: I64) -> ?List[PeerCandidate] {
 		let chanCount = self.opts.channels.Len()
+		let unreliableQueued = self.unreliableQueue.Len()
+		var estTotal = unreliableQueued
+		var ch: I64 = 0
+		for ch < chanCount {
+			if self.opts.channels[ch].IsReliable() {
+				estTotal += self.senders[ch].InFlightRef()
+			}
+			ch += 1
+		}
+		if estTotal == 0 {
+			return .None
+		}
+		let candidates: List[PeerCandidate] = List[PeerCandidate].WithCapacity(estTotal)
+		let rto = self.rtt.RtoMs()
+		ch = 0
 		for ch < chanCount {
 			if self.opts.channels[ch].IsReliable() {
 				self.senders[ch].CollectDueInto(ch, nowMs, rto, self.opts.maxRtoMs, candidates)
 			}
 			ch += 1
 		}
-		let unreliableQueued = self.unreliableQueue.Len()
 		if unreliableQueued > 0 {
-			candidates.Reserve(unreliableQueued)
+			let uq = self.unreliableQueue.AsSlice()
+			var u: I64 = 0
+			for u < unreliableQueued {
+				let q = uq[u]
+				let rec = MessageRecord{ channel: q.channel; msgId: 0 as U16; data: q.data }
+				candidates.Push(PeerCandidate{ reliable: false; record: rec })
+				u += 1
+			}
+			self.unreliableQueue.Clear()
 		}
-		var u: I64 = 0
-		for u < unreliableQueued {
-			let q = self.unreliableQueue[u]
-			let rec = MessageRecord{ channel: q.channel; msgId: 0 as U16; data: q.data }
-			candidates.Push(PeerCandidate{ reliable: false; record: rec })
-			u += 1
+		if candidates.Len() == 0 {
+			return .None
 		}
-		self.unreliableQueue.Clear()
+		.Some(candidates)
+	}
 
-		let maxPackets = self.opts.maxPacketsPerUpdate
-		let maxBytes = self.opts.maxDatagramBytes
-		var maxRecords = self.opts.maxMessagesPerPacket
-		if maxRecords > 64 {
-			maxRecords = 64
-		}
-		var idx: I64 = 0
-		let totalCandidates = candidates.Len()
-		let packetCap = if totalCandidates < maxPackets {
-			totalCandidates
-		} else {
-			maxPackets
-		}
-		let packets: List[List[U8]] = if packetCap > 0 {
-			List[List[U8]].WithCapacity(packetCap)
-		} else {
-			List[List[U8]].New()
-		}
-		for packets.Len() < maxPackets && idx < totalCandidates {
-			let startIdx = idx
-			var pktSize: I64 = 17
-			var recCount: I64 = 0
-			var relCount: I64 = 0
-			for idx < totalCandidates && recCount < maxRecords {
-				let cand = candidates[idx]
-				let recSize = 1 + (if cand.reliable { 2 } else { 0 }) + 2 + cand.record.data.Len()
-				if pktSize + recSize > maxBytes {
+	/// Builds all outgoing datagrams for this tick directly into `outgoing` without intermediate packet lists.
+	fun BuildOutgoingInto(var self, nowMs: I64, outgoing: List[Datagram]) {
+		var sentPackets: I64 = 0
+		if let .Some(candidates) = self.CollectCandidates(nowMs) {
+			let candSlice = candidates.AsSlice()
+			let totalCandidates = candSlice.Len()
+			let maxPackets = self.opts.maxPacketsPerUpdate
+			let maxBytes = self.opts.maxDatagramBytes
+			var maxRecords = self.opts.maxMessagesPerPacket
+			if maxRecords > 64 {
+				maxRecords = 64
+			}
+			var idx: I64 = 0
+			for sentPackets < maxPackets && idx < totalCandidates {
+				let startIdx = idx
+				var pktSize: I64 = 17
+				var recCount: I64 = 0
+				var relCount: I64 = 0
+				for idx < totalCandidates && recCount < maxRecords {
+					let cand = candSlice[idx]
+					let recSize = 3 + (if cand.reliable { 2 } else { 0 }) + cand.record.data.Len()
+					if pktSize + recSize > maxBytes {
+						break
+					}
+					recCount += 1
+					if cand.reliable {
+						relCount += 1
+					}
+					pktSize += recSize
+					idx += 1
+				}
+				if recCount == 0 {
 					break
 				}
-				recCount += 1
-				if cand.reliable {
-					relCount += 1
+				let pktRefs: List[ReliableRef] = if relCount > 0 {
+					List[ReliableRef].WithCapacity(relCount)
+				} else {
+					self.sent.emptyRefs
 				}
-				pktSize += recSize
-				idx += 1
-			}
-			if recCount == 0 {
-				break
-			}
-			let pktRecords: List[MessageRecord] = List[MessageRecord].WithCapacity(recCount)
-			let pktRefs: List[ReliableRef] = if relCount > 0 {
-				List[ReliableRef].WithCapacity(relCount)
-			} else {
-				List[ReliableRef].New()
-			}
-			var bi = startIdx
-			for bi < idx {
-				let cand = candidates[bi]
-				pktRecords.Push(cand.record)
-				if cand.reliable {
-					pktRefs.Push(ReliableRef{ channel: cand.record.channel; msgId: cand.record.msgId })
+				let seq = self.sendSeq
+				self.sendSeq = (seq as I64 + 1 & 0xFFFF) as U16
+				let h = ConnHeader{
+					connId: self.connId
+					seq: seq
+					ack: self.win.Ack()
+					ackBits: self.win.AckBits()
+					hasAck: self.win.HasAny()
 				}
-				bi += 1
+				let wire = EncodePayloadCandidates(self.opts.protocolId, h, candSlice, startIdx, idx, pktSize)
+				outgoing.Push(Datagram{ host: self.host; port: self.port; data: wire })
+				var bi = startIdx
+				for bi < idx {
+					let cand = candSlice[bi]
+					if cand.reliable {
+						let rec = cand.record
+						pktRefs.Push(ReliableRef{ channel: rec.channel; msgId: rec.msgId })
+						if self.senders[rec.channel].MarkSentReturnWasResend(rec.msgId, nowMs) {
+							self.stats.messagesResent += 1
+						} else {
+							self.stats.messagesSent += 1
+						}
+					} else {
+						self.stats.messagesSent += 1
+					}
+					bi += 1
+				}
+				self.sent.RecordOwned(seq, nowMs, pktRefs)
+				self.stats.packetsSent += 1
+				sentPackets += 1
 			}
+			var droppedUnreliable: I64 = 0
+			var di = idx
+			for di < totalCandidates {
+				if !candSlice[di].reliable {
+					droppedUnreliable += 1
+				}
+				di += 1
+			}
+			self.stats.droppedUnreliableOverflow += droppedUnreliable
+		}
+
+		if sentPackets == 0 && (self.needAck || nowMs - self.lastSendMs >= self.opts.keepAliveMs) {
 			let seq = self.sendSeq
 			self.sendSeq = (seq as I64 + 1 & 0xFFFF) as U16
 			let h = ConnHeader{
@@ -324,45 +449,103 @@ def Peer {
 				ackBits: self.win.AckBits()
 				hasAck: self.win.HasAny()
 			}
-			match EncodePacket(
-				WirePacket.Payload{ protocolId: self.opts.protocolId; header: h; records: pktRecords },
-				self.opts.channels,
-			) {
-				.Ok(wire) => {
-					packets.Push(wire)
-					var ri: I64 = 0
-					for ri < pktRecords.Len() {
-						let rec = pktRecords[ri]
-						if self.opts.channels[rec.channel].IsReliable() {
-							let wasSent = self.senders[rec.channel].HasSent(rec.msgId)
-							if wasSent {
-								self.stats.messagesResent += 1
-							} else {
-								self.stats.messagesSent += 1
-							}
-							self.senders[rec.channel].MarkSent(rec.msgId, nowMs)
+			let wire = EncodeKeepAliveWire(self.opts.protocolId, h)
+			outgoing.Push(Datagram{ host: self.host; port: self.port; data: wire })
+			self.sent.RecordEmpty(seq, nowMs)
+			self.stats.packetsSent += 1
+			sentPackets = 1
+		}
+		if sentPackets > 0 {
+			self.lastSendMs = nowMs
+			self.needAck = false
+		}
+	}
+
+	/// Builds all packet byte buffers this peer should send this tick.
+	pub fun BuildOutgoing(var self, nowMs: I64) -> List[List[U8]] {
+		let maxPackets = self.opts.maxPacketsPerUpdate
+		var packets: List[List[U8]] = List[List[U8]].New()
+		if let .Some(candidates) = self.CollectCandidates(nowMs) {
+			let candSlice = candidates.AsSlice()
+			let totalCandidates = candSlice.Len()
+			let maxBytes = self.opts.maxDatagramBytes
+			var maxRecords = self.opts.maxMessagesPerPacket
+			if maxRecords > 64 {
+				maxRecords = 64
+			}
+			let packetCap = if totalCandidates < maxPackets {
+				totalCandidates
+			} else {
+				maxPackets
+			}
+			packets = List[List[U8]].WithCapacity(packetCap)
+			var idx: I64 = 0
+			for packets.Len() < maxPackets && idx < totalCandidates {
+				let startIdx = idx
+				var pktSize: I64 = 17
+				var recCount: I64 = 0
+				var relCount: I64 = 0
+				for idx < totalCandidates && recCount < maxRecords {
+					let cand = candSlice[idx]
+					let recSize = 3 + (if cand.reliable { 2 } else { 0 }) + cand.record.data.Len()
+					if pktSize + recSize > maxBytes {
+						break
+					}
+					recCount += 1
+					if cand.reliable {
+						relCount += 1
+					}
+					pktSize += recSize
+					idx += 1
+				}
+				if recCount == 0 {
+					break
+				}
+				let pktRefs: List[ReliableRef] = if relCount > 0 {
+					List[ReliableRef].WithCapacity(relCount)
+				} else {
+					self.sent.emptyRefs
+				}
+				let seq = self.sendSeq
+				self.sendSeq = (seq as I64 + 1 & 0xFFFF) as U16
+				let h = ConnHeader{
+					connId: self.connId
+					seq: seq
+					ack: self.win.Ack()
+					ackBits: self.win.AckBits()
+					hasAck: self.win.HasAny()
+				}
+				let wire = EncodePayloadCandidates(self.opts.protocolId, h, candSlice, startIdx, idx, pktSize)
+				packets.Push(wire)
+				var bi = startIdx
+				for bi < idx {
+					let cand = candSlice[bi]
+					if cand.reliable {
+						let rec = cand.record
+						pktRefs.Push(ReliableRef{ channel: rec.channel; msgId: rec.msgId })
+						if self.senders[rec.channel].MarkSentReturnWasResend(rec.msgId, nowMs) {
+							self.stats.messagesResent += 1
 						} else {
 							self.stats.messagesSent += 1
 						}
-						ri += 1
+					} else {
+						self.stats.messagesSent += 1
 					}
-					self.sent.RecordOwned(seq, nowMs, pktRefs)
-					self.stats.packetsSent += 1
+					bi += 1
 				}
-				.Err(_) => {
-					break
+				self.sent.RecordOwned(seq, nowMs, pktRefs)
+				self.stats.packetsSent += 1
+			}
+			var droppedUnreliable: I64 = 0
+			var di = idx
+			for di < totalCandidates {
+				if !candSlice[di].reliable {
+					droppedUnreliable += 1
 				}
+				di += 1
 			}
+			self.stats.droppedUnreliableOverflow += droppedUnreliable
 		}
-		var droppedUnreliable: I64 = 0
-		var di = idx
-		for di < totalCandidates {
-			if !candidates[di].reliable {
-				droppedUnreliable += 1
-			}
-			di += 1
-		}
-		self.stats.droppedUnreliableOverflow += droppedUnreliable
 
 		if packets.Len() == 0 && (self.needAck || nowMs - self.lastSendMs >= self.opts.keepAliveMs) {
 			let seq = self.sendSeq
@@ -374,14 +557,10 @@ def Peer {
 				ackBits: self.win.AckBits()
 				hasAck: self.win.HasAny()
 			}
-			match EncodePacket(WirePacket.KeepAlive{ protocolId: self.opts.protocolId; header: h }, self.opts.channels) {
-				.Ok(wire) => {
-					packets.Push(wire)
-					self.sent.RecordEmpty(seq, nowMs)
-					self.stats.packetsSent += 1
-				}
-				.Err(_) => {}
-			}
+			let wire = EncodeKeepAliveWire(self.opts.protocolId, h)
+			packets.Push(wire)
+			self.sent.RecordEmpty(seq, nowMs)
+			self.stats.packetsSent += 1
 		}
 		if packets.Len() > 0 {
 			self.lastSendMs = nowMs

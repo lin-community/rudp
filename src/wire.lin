@@ -92,16 +92,18 @@ fun WireMalformed(reason: String) -> RudpError {
 	RudpError.New(.Io, "malformed: " + reason)
 }
 
-// Hot decode loop: decoder bounds-checks before calling these readers. Direct
-// byte shifts benchmark faster than Option-returning core.bits.ReadU*BE wrappers
-// on 0.20.0 (matching the msgpack codec review finding), so keep them unchecked.
-fun WireReadU16(buf: List[U8], off: I64) -> U16 {
+// Hot decode loop: decoder bounds-checks before calling these readers.
+@Inline
+@NoGC
+fun WireReadU16Slice(buf: Slice[U8], off: I64) -> U16 {
 	let b0 = buf[off] as U16
 	let b1 = buf[off + 1] as U16
 	(b0 << (8 as U16)) | b1
 }
 
-fun WireReadU32(buf: List[U8], off: I64) -> U32 {
+@Inline
+@NoGC
+fun WireReadU32Slice(buf: Slice[U8], off: I64) -> U32 {
 	let b0 = buf[off] as U32
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
@@ -109,10 +111,42 @@ fun WireReadU32(buf: List[U8], off: I64) -> U32 {
 	(b0 << (24 as U32)) | (b1 << (16 as U32)) | (b2 << (8 as U32)) | b3
 }
 
-fun WireReadU64(buf: List[U8], off: I64) -> U64 {
-	let hi = WireReadU32(buf, off) as U64
-	let lo = WireReadU32(buf, off + 4) as U64
+@Inline
+@NoGC
+fun WireReadU64Slice(buf: Slice[U8], off: I64) -> U64 {
+	let hi = WireReadU32Slice(buf, off) as U64
+	let lo = WireReadU32Slice(buf, off + 4) as U64
 	(hi << (32 as U64)) | lo
+}
+
+@Inline
+@NoGC
+fun WireStagePutU16(var buf: Array[U8, 256], pos: I64, v: U16) -> I64 {
+	buf[pos] = ((v >> (8 as U16)) & (0xFF as U16)) as U8
+	buf[pos + 1] = (v & (0xFF as U16)) as U8
+	pos + 2
+}
+
+@Inline
+@NoGC
+fun WireStagePutU32(var buf: Array[U8, 256], pos: I64, v: U32) -> I64 {
+	buf[pos] = ((v >> (24 as U32)) & (0xFF as U32)) as U8
+	buf[pos + 1] = ((v >> (16 as U32)) & (0xFF as U32)) as U8
+	buf[pos + 2] = ((v >> (8 as U32)) & (0xFF as U32)) as U8
+	buf[pos + 3] = (v & (0xFF as U32)) as U8
+	pos + 4
+}
+
+@Inline
+@NoGC
+fun WireStagePutHeader(var buf: Array[U8, 256], protocolId: U32, pktType: U8, h: ConnHeader) -> I64 {
+	var pos = WireStagePutU32(var buf, 0, protocolId)
+	buf[pos] = pktType | (if h.hasAck { WIRE_ACK_FLAG } else { 0u8 })
+	pos += 1
+	pos = WireStagePutU32(var buf, pos, h.connId)
+	pos = WireStagePutU16(var buf, pos, h.seq)
+	pos = WireStagePutU16(var buf, pos, h.ack)
+	WireStagePutU32(var buf, pos, h.ackBits)
 }
 
 fun WirePushU16(dst: List[U8], v: U16) {
@@ -132,23 +166,33 @@ fun WirePushU64(dst: List[U8], v: U64) {
 	WirePushU32(dst, (v & (0xFFFFFFFF as U64)) as U32)
 }
 
-/// Copies `buf[start..endExclusive]` into a newly allocated byte list with exact capacity.
-fun WireCopyRange(buf: List[U8], start: I64, endExclusive: I64) -> List[U8] {
+/// Copies `src[start..endExclusive]` into a newly allocated byte list with exact capacity.
+@Inline
+fun WireCopyRangeSlice(src: Slice[U8], start: I64, endExclusive: I64) -> List[U8] {
 	let n = endExclusive - start
 	if n <= 0 {
 		return List[U8].New()
 	}
 	let out: List[U8] = List[U8].WithCapacity(n)
-	out.AppendSlice(buf[start..endExclusive])
+	out.AppendSlice(src[start..endExclusive])
 	out
 }
 
-/// Returns an independent byte copy of `src`, preallocated to `src.Len()`.
-fun WireCopyBytes(src: List[U8]) -> List[U8] {
-	WireCopyRange(src, 0, src.Len())
+/// Copies `buf[start..endExclusive]` into a newly allocated byte list with exact capacity.
+@Inline
+fun WireCopyRange(buf: List[U8], start: I64, endExclusive: I64) -> List[U8] {
+	WireCopyRangeSlice(buf.AsSlice(), start, endExclusive)
 }
 
-fun WireAllZero(buf: List[U8], start: I64, endExclusive: I64) -> Bool {
+/// Returns an independent byte copy of `src`, preallocated to `src.Len()`.
+@Inline
+fun WireCopyBytes(src: List[U8]) -> List[U8] {
+	let s = src.AsSlice()
+	WireCopyRangeSlice(s, 0, s.Len())
+}
+
+@NoGC
+fun WireAllZeroSlice(buf: Slice[U8], start: I64, endExclusive: I64) -> Bool {
 	var i = start
 	for i < endExclusive {
 		if buf[i] != 0 as U8 {
@@ -166,23 +210,78 @@ fun WirePadZero(dst: List[U8], totalLen: I64) {
 }
 
 fun WireAppendHeader(dst: List[U8], protocolId: U32, pktType: U8, h: ConnHeader) {
-	WirePushU32(dst, protocolId)
-	let typeByte = pktType | (if h.hasAck { WIRE_ACK_FLAG } else { 0u8 })
-	dst.Push(typeByte)
-	WirePushU32(dst, h.connId)
-	WirePushU16(dst, h.seq)
-	WirePushU16(dst, h.ack)
-	WirePushU32(dst, h.ackBits)
+	var hdr = Array[U8, 256].Zero()
+	let n = WireStagePutHeader(var hdr, protocolId, pktType, h)
+	dst.AppendSlice(hdr.AsSlice()[0..n])
 }
 
-fun WireDecodeHeader(buf: List[U8], ackFlag: Bool) -> ConnHeader {
+@Inline
+@NoGC
+fun WireDecodeHeaderSlice(buf: Slice[U8], ackFlag: Bool) -> ConnHeader {
 	ConnHeader{
-		connId: WireReadU32(buf, 5)
-		seq: WireReadU16(buf, 9)
-		ack: WireReadU16(buf, 11)
-		ackBits: WireReadU32(buf, 13)
+		connId: WireReadU32Slice(buf, 5)
+		seq: WireReadU16Slice(buf, 9)
+		ack: WireReadU16Slice(buf, 11)
+		ackBits: WireReadU32Slice(buf, 13)
 		hasAck: ackFlag
 	}
+}
+
+/// Fast internal encoder for `Peer.BuildOutgoing`: avoids intermediate `pktRecords` and duplicate validation.
+fun EncodePayloadCandidates(
+	protocolId: U32,
+	h: ConnHeader,
+	candidates: Slice[PeerCandidate],
+	startIdx: I64,
+	endIdx: I64,
+	exactSize: I64,
+) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(exactSize)
+	var stage = Array[U8, 256].Zero()
+	var sp = WireStagePutHeader(var stage, protocolId, WIRE_TYPE_PAYLOAD, h)
+	var i = startIdx
+	for i < endIdx {
+		let cand = candidates[i]
+		let rec = cand.record
+		let dataSlice = rec.data.AsSlice()
+		let dataLen = dataSlice.Len()
+		if sp + 5 > 256 {
+			out.AppendSlice(stage.AsSlice()[0..sp])
+			sp = 0
+		}
+		stage[sp] = rec.channel as U8
+		sp += 1
+		if cand.reliable {
+			sp = WireStagePutU16(var stage, sp, rec.msgId)
+		}
+		sp = WireStagePutU16(var stage, sp, dataLen as U16)
+		if dataLen > 0 {
+			if dataLen <= 24 && sp + dataLen <= 256 {
+				var k: I64 = 0
+				for k < dataLen {
+					stage[sp + k] = dataSlice[k]
+					k += 1
+				}
+				sp += dataLen
+			} else {
+				out.AppendSlice(stage.AsSlice()[0..sp])
+				sp = 0
+				out.AppendSlice(dataSlice)
+			}
+		}
+		i += 1
+	}
+	if sp > 0 {
+		out.AppendSlice(stage.AsSlice()[0..sp])
+	}
+	out
+}
+
+/// Fast internal encoder for 17-byte `KEEPALIVE` packets.
+fun EncodeKeepAliveWire(protocolId: U32, h: ConnHeader) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(WIRE_CONNECTED_HEADER_LEN)
+	WireAppendHeader(out, protocolId, WIRE_TYPE_KEEPALIVE, h)
+	out
 }
 
 /// Encodes `p` into a fresh big-endian byte buffer according to the channel layout.
@@ -207,7 +306,7 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			out.Push(WIRE_TYPE_CHALLENGE)
 			WirePushU64(out, nonce)
 			WirePushU64(out, issuedAt)
-			out.AppendSlice(cookie[0..WIRE_COOKIE_LEN])
+			out.AppendSlice(cookie.AsSlice()[0..WIRE_COOKIE_LEN])
 			.Ok(out)
 		}
 		.ChallengeResponse{ protocolId: pid; clientNonce: nonce; issuedAtMs: issuedAt; cookie } => {
@@ -219,7 +318,7 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			out.Push(WIRE_TYPE_CHALLENGE_RESPONSE)
 			WirePushU64(out, nonce)
 			WirePushU64(out, issuedAt)
-			out.AppendSlice(cookie[0..WIRE_COOKIE_LEN])
+			out.AppendSlice(cookie.AsSlice()[0..WIRE_COOKIE_LEN])
 			WirePadZero(out, WIRE_CHALLENGE_RESPONSE_LEN)
 			.Ok(out)
 		}
@@ -242,40 +341,65 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 			.Ok(out)
 		}
 		.Payload{ protocolId: pid; header: h; records } => {
-			let count = records.Len()
+			let recs = records.AsSlice()
+			let count = recs.Len()
 			if count < 1 || count > WIRE_MAX_RECORDS {
 				return .Err(WireMalformed("payload record count out of range"))
 			}
+			let chs = channels.AsSlice()
+			let chanCount = chs.Len()
 			var totalSize: I64 = WIRE_CONNECTED_HEADER_LEN
 			var v: I64 = 0
 			for v < count {
-				let rec = records[v]
-				if rec.channel < 0 || rec.channel >= channels.Len() {
+				let rec = recs[v]
+				if rec.channel < 0 || rec.channel >= chanCount {
 					return .Err(WireMalformed("record channel out of range"))
 				}
-				if rec.data.Len() > 65535 {
+				let dlen = rec.data.Len()
+				if dlen > 65535 {
 					return .Err(WireMalformed("record data exceeds 65535 bytes"))
 				}
-				let kind = channels[rec.channel]
-				totalSize += 1 + (if kind.IsReliable() { 2 } else { 0 }) + 2 + rec.data.Len()
+				let kind = chs[rec.channel]
+				totalSize += 3 + (if kind.IsReliable() { 2 } else { 0 }) + dlen
 				v += 1
 			}
 			let out: List[U8] = List[U8].WithCapacity(totalSize)
-			WireAppendHeader(out, pid, WIRE_TYPE_PAYLOAD, h)
+			var stage = Array[U8, 256].Zero()
+			var sp = WireStagePutHeader(var stage, pid, WIRE_TYPE_PAYLOAD, h)
 			var i: I64 = 0
 			for i < count {
-				let rec = records[i]
-				let kind = channels[rec.channel]
-				out.Push(rec.channel as U8)
-				if kind.IsReliable() {
-					WirePushU16(out, rec.msgId)
+				let rec = recs[i]
+				let kind = chs[rec.channel]
+				let dataSlice = rec.data.AsSlice()
+				let dataLen = dataSlice.Len()
+				if sp + 5 > 256 {
+					out.AppendSlice(stage.AsSlice()[0..sp])
+					sp = 0
 				}
-				let dataLen = rec.data.Len()
-				WirePushU16(out, dataLen as U16)
+				stage[sp] = rec.channel as U8
+				sp += 1
+				if kind.IsReliable() {
+					sp = WireStagePutU16(var stage, sp, rec.msgId)
+				}
+				sp = WireStagePutU16(var stage, sp, dataLen as U16)
 				if dataLen > 0 {
-					out.AppendSlice(rec.data[0..dataLen])
+					if dataLen <= 24 && sp + dataLen <= 256 {
+						var k: I64 = 0
+						for k < dataLen {
+							stage[sp + k] = dataSlice[k]
+							k += 1
+						}
+						sp += dataLen
+					} else {
+						out.AppendSlice(stage.AsSlice()[0..sp])
+						sp = 0
+						out.AppendSlice(dataSlice)
+					}
 				}
 				i += 1
+			}
+			if sp > 0 {
+				out.AppendSlice(stage.AsSlice()[0..sp])
 			}
 			.Ok(out)
 		}
@@ -295,15 +419,78 @@ pub fun EncodePacket(p: WirePacket, channels: List[ChannelKind]) -> List[U8] ! R
 
 /// Decodes one UDP payload into a `WirePacket`, rejecting malformed input.
 pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket ! RudpError {
-	let n = buf.Len()
+	let src = buf.AsSlice()
+	let n = src.Len()
 	if n < 5 {
 		return .Err(WireMalformed("packet shorter than 5 bytes"))
 	}
-	let pid = WireReadU32(buf, 0)
-	let typeByte = buf[4]
+	let pid = WireReadU32Slice(src, 0)
+	let typeByte = src[4]
 	let rawType = typeByte & WIRE_TYPE_MASK
 	let ackFlag = (typeByte & WIRE_ACK_FLAG) != 0 as U8
 
+	if rawType == WIRE_TYPE_PAYLOAD {
+		if n < WIRE_CONNECTED_HEADER_LEN {
+			return .Err(WireMalformed("payload shorter than connected header"))
+		}
+		let chs = channels.AsSlice()
+		let chanCount = chs.Len()
+		let h = WireDecodeHeaderSlice(src, ackFlag)
+		var initCap = (n - WIRE_CONNECTED_HEADER_LEN) / 3
+		if initCap > 16 {
+			initCap = 16
+		}
+		let records: List[MessageRecord] = List[MessageRecord].WithCapacity(initCap)
+		var pos: I64 = WIRE_CONNECTED_HEADER_LEN
+		for pos < n {
+			if records.Len() >= WIRE_MAX_RECORDS {
+				return .Err(WireMalformed("payload has too many records"))
+			}
+			let channel = src[pos] as I64
+			pos += 1
+			if channel < 0 || channel >= chanCount {
+				return .Err(WireMalformed("record channel out of range"))
+			}
+			var msgId: U16 = 0 as U16
+			if chs[channel].IsReliable() {
+				if n - pos < 2 {
+					return .Err(WireMalformed("payload record msgId truncated"))
+				}
+				msgId = WireReadU16Slice(src, pos)
+				pos += 2
+			}
+			if n - pos < 2 {
+				return .Err(WireMalformed("payload record length truncated"))
+			}
+			let dlen = WireReadU16Slice(src, pos) as I64
+			pos += 2
+			if dlen > n - pos {
+				return .Err(WireMalformed("payload record data truncated"))
+			}
+			let data = WireCopyRangeSlice(src, pos, pos + dlen)
+			pos += dlen
+			records.Push(MessageRecord{ channel: channel; msgId: msgId; data: data })
+		}
+		if records.Len() == 0 {
+			return .Err(WireMalformed("payload has no records"))
+		}
+		return .Ok(WirePacket.Payload{ protocolId: pid; header: h; records: records })
+	}
+	if rawType == WIRE_TYPE_KEEPALIVE {
+		if n != WIRE_CONNECTED_HEADER_LEN {
+			return .Err(WireMalformed("keepalive length must be 17"))
+		}
+		let h = WireDecodeHeaderSlice(src, ackFlag)
+		return .Ok(WirePacket.KeepAlive{ protocolId: pid; header: h })
+	}
+	if rawType == WIRE_TYPE_DISCONNECT {
+		if n != WIRE_DISCONNECT_LEN {
+			return .Err(WireMalformed("disconnect length must be 18"))
+		}
+		let h = WireDecodeHeaderSlice(src, ackFlag)
+		let reason = src[17]
+		return .Ok(WirePacket.Disconnect{ protocolId: pid; header: h; reason: reason })
+	}
 	if rawType == WIRE_TYPE_CONNECT_REQUEST {
 		if ackFlag {
 			return .Err(WireMalformed("handshake packet has ACK flag"))
@@ -311,12 +498,12 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		if n != WIRE_CONNECT_REQUEST_LEN {
 			return .Err(WireMalformed("connect request length must be 128"))
 		}
-		if !WireAllZero(buf, 18, WIRE_CONNECT_REQUEST_LEN) {
+		if !WireAllZeroSlice(src, 18, WIRE_CONNECT_REQUEST_LEN) {
 			return .Err(WireMalformed("connect request padding is non-zero"))
 		}
-		let version = buf[5]
-		let nonce = WireReadU64(buf, 6)
-		let hash = WireReadU32(buf, 14)
+		let version = src[5]
+		let nonce = WireReadU64Slice(src, 6)
+		let hash = WireReadU32Slice(src, 14)
 		return .Ok(WirePacket.ConnectRequest{
 			protocolId: pid
 			version: version
@@ -331,9 +518,9 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		if n != WIRE_CHALLENGE_LEN {
 			return .Err(WireMalformed("challenge length must be 37"))
 		}
-		let nonce = WireReadU64(buf, 5)
-		let issuedAt = WireReadU64(buf, 13)
-		let cookie = WireCopyRange(buf, 21, 37)
+		let nonce = WireReadU64Slice(src, 5)
+		let issuedAt = WireReadU64Slice(src, 13)
+		let cookie = WireCopyRangeSlice(src, 21, 37)
 		return .Ok(WirePacket.Challenge{
 			protocolId: pid
 			clientNonce: nonce
@@ -348,12 +535,12 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		if n != WIRE_CHALLENGE_RESPONSE_LEN {
 			return .Err(WireMalformed("challenge response length must be 128"))
 		}
-		if !WireAllZero(buf, 37, WIRE_CHALLENGE_RESPONSE_LEN) {
+		if !WireAllZeroSlice(src, 37, WIRE_CHALLENGE_RESPONSE_LEN) {
 			return .Err(WireMalformed("challenge response padding is non-zero"))
 		}
-		let nonce = WireReadU64(buf, 5)
-		let issuedAt = WireReadU64(buf, 13)
-		let cookie = WireCopyRange(buf, 21, 37)
+		let nonce = WireReadU64Slice(src, 5)
+		let issuedAt = WireReadU64Slice(src, 13)
+		let cookie = WireCopyRangeSlice(src, 21, 37)
 		return .Ok(WirePacket.ChallengeResponse{
 			protocolId: pid
 			clientNonce: nonce
@@ -368,10 +555,10 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		if n != WIRE_CONNECT_ACCEPT_LEN {
 			return .Err(WireMalformed("connect accept length must be 21"))
 		}
-		let nonce = WireReadU64(buf, 5)
-		let connId = WireReadU32(buf, 13)
-		let maxBytes = WireReadU16(buf, 17)
-		let reserved = WireReadU16(buf, 19)
+		let nonce = WireReadU64Slice(src, 5)
+		let connId = WireReadU32Slice(src, 13)
+		let maxBytes = WireReadU16Slice(src, 17)
+		let reserved = WireReadU16Slice(src, 19)
 		if reserved != 0 as U16 {
 			return .Err(WireMalformed("connect accept reserved field is non-zero"))
 		}
@@ -389,79 +576,19 @@ pub fun DecodePacket(buf: List[U8], channels: List[ChannelKind]) -> WirePacket !
 		if n != WIRE_CONNECT_DENY_LEN {
 			return .Err(WireMalformed("connect deny length must be 14"))
 		}
-		let nonce = WireReadU64(buf, 5)
-		let reason = buf[13]
+		let nonce = WireReadU64Slice(src, 5)
+		let reason = src[13]
 		return .Ok(WirePacket.ConnectDeny{ protocolId: pid; clientNonce: nonce; reason: reason })
-	}
-	if rawType == WIRE_TYPE_PAYLOAD {
-		if n < WIRE_CONNECTED_HEADER_LEN {
-			return .Err(WireMalformed("payload shorter than connected header"))
-		}
-		let h = WireDecodeHeader(buf, ackFlag)
-		var maxRecords = (n - WIRE_CONNECTED_HEADER_LEN) / 3
-		if maxRecords > WIRE_MAX_RECORDS {
-			maxRecords = WIRE_MAX_RECORDS
-		}
-		let records: List[MessageRecord] = List[MessageRecord].WithCapacity(maxRecords)
-		var pos: I64 = WIRE_CONNECTED_HEADER_LEN
-		for pos < n {
-			if records.Len() >= WIRE_MAX_RECORDS {
-				return .Err(WireMalformed("payload has too many records"))
-			}
-			let chByte = buf[pos]
-			pos += 1
-			let channel = chByte as I64
-			if channel < 0 || channel >= channels.Len() {
-				return .Err(WireMalformed("record channel out of range"))
-			}
-			let kind = channels[channel]
-			var msgId: U16 = 0 as U16
-			if kind.IsReliable() {
-				if n - pos < 2 {
-					return .Err(WireMalformed("payload record msgId truncated"))
-				}
-				msgId = WireReadU16(buf, pos)
-				pos += 2
-			}
-			if n - pos < 2 {
-				return .Err(WireMalformed("payload record length truncated"))
-			}
-			let dlen = WireReadU16(buf, pos) as I64
-			pos += 2
-			if dlen > n - pos {
-				return .Err(WireMalformed("payload record data truncated"))
-			}
-			let data = WireCopyRange(buf, pos, pos + dlen)
-			pos += dlen
-			records.Push(MessageRecord{ channel: channel; msgId: msgId; data: data })
-		}
-		if records.Len() == 0 {
-			return .Err(WireMalformed("payload has no records"))
-		}
-		return .Ok(WirePacket.Payload{ protocolId: pid; header: h; records: records })
-	}
-	if rawType == WIRE_TYPE_KEEPALIVE {
-		if n != WIRE_CONNECTED_HEADER_LEN {
-			return .Err(WireMalformed("keepalive length must be 17"))
-		}
-		let h = WireDecodeHeader(buf, ackFlag)
-		return .Ok(WirePacket.KeepAlive{ protocolId: pid; header: h })
-	}
-	if rawType == WIRE_TYPE_DISCONNECT {
-		if n != WIRE_DISCONNECT_LEN {
-			return .Err(WireMalformed("disconnect length must be 18"))
-		}
-		let h = WireDecodeHeader(buf, ackFlag)
-		let reason = buf[17]
-		return .Ok(WirePacket.Disconnect{ protocolId: pid; header: h; reason: reason })
 	}
 	.Err(WireMalformed("unknown packet type"))
 }
 
 /// Peeks the 32-bit protocol id from the first four bytes, or `.None` if shorter than five bytes.
+@Inline
 pub fun PeekProtocolId(buf: List[U8]) -> ?U32 {
-	if buf.Len() < 5 {
+	let src = buf.AsSlice()
+	if src.Len() < 5 {
 		return .None
 	}
-	.Some(WireReadU32(buf, 0))
+	.Some(WireReadU32Slice(src, 0))
 }

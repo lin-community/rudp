@@ -174,23 +174,13 @@ def ClientCore {
 								if h.connId != self.connId {
 									return
 								}
-								let delivered = peerPtr.OnPacket(pkt, nowMs)
-								var i: I64 = 0
-								for i < delivered.Len() {
-									self.events.Push(RudpEvent.Message(self.connId, delivered[i].0, delivered[i].1))
-									i += 1
-								}
+								peerPtr.OnPacketInto(pkt, nowMs, self.connId, self.events)
 							}
 							.KeepAlive{ header: h } => {
 								if h.connId != self.connId {
 									return
 								}
-								let delivered = peerPtr.OnPacket(pkt, nowMs)
-								var i: I64 = 0
-								for i < delivered.Len() {
-									self.events.Push(RudpEvent.Message(self.connId, delivered[i].0, delivered[i].1))
-									i += 1
-								}
+								peerPtr.OnPacketInto(pkt, nowMs, self.connId, self.events)
 							}
 							.Disconnect{ header: h; reason } => {
 								if h.connId != self.connId {
@@ -235,17 +225,12 @@ def ClientCore {
 			.Connected => {
 				match self.peer {
 					.Some(peerPtr) => {
-						if peerPtr.IsTimedOut(nowMs) {
+						if nowMs - peerPtr.lastRecvMs >= peerPtr.opts.timeoutMs {
 							let cid = self.connId
 							self.state = .Disconnected
 							self.events.Push(RudpEvent.Disconnected(cid, DisconnectReason.Timeout))
 						} else {
-							let pkts = peerPtr.BuildOutgoing(nowMs)
-							var i: I64 = 0
-							for i < pkts.Len() {
-								self.outgoing.Push(Datagram{ host: self.serverHost; port: self.serverPort; data: pkts[i] })
-								i += 1
-							}
+							peerPtr.BuildOutgoingInto(nowMs, self.outgoing)
 						}
 					}
 					.None => {}

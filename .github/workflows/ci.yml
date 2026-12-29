@@ -21,6 +21,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Configure git line endings (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)

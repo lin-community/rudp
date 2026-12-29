@@ -144,8 +144,55 @@ def ServerCore {
 				return
 			}
 		}
-		let addrKey = ServerCore.AddrKey(host, port)
 		match pkt {
+			.Payload{ header: h; records: r } => {
+				_ = r
+				let peerPtr = match self.peers.Get(h.connId) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if peerPtr.host != host || peerPtr.port != port {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				peerPtr.OnPacketInto(pkt, nowMs, h.connId, self.events)
+			}
+			.KeepAlive{ header: h } => {
+				let peerPtr = match self.peers.Get(h.connId) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if peerPtr.host != host || peerPtr.port != port {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				peerPtr.OnPacketInto(pkt, nowMs, h.connId, self.events)
+			}
+			.Disconnect{ header: h; reason } => {
+				let peerPtr = match self.peers.Get(h.connId) {
+					.Some(peer) => peer
+					.None => {
+						self.stats.droppedUnknownConn += 1
+						return
+					}
+				}
+				if peerPtr.host != host || peerPtr.port != port {
+					self.stats.droppedUnknownConn += 1
+					return
+				}
+				let addrKey = ServerCore.AddrKey(host, port)
+				let nonce = peerPtr.clientNonce
+				_ = self.peers.Delete(h.connId)
+				_ = self.addrToConn.Delete(addrKey)
+				self.recentlyClosed.Set(addrKey, .(nonce, nowMs + self.opts.challengeTtlMs))
+				self.events.Push(RudpEvent.Disconnected(h.connId, DisconnectReason.RemoteClose(reason)))
+			}
 			.ConnectRequest{ protocolId: p; version; clientNonce: nonce; layoutHash: hash } => {
 				_ = p
 				if !self.handshakeBucket.TryTake(nowMs) {
@@ -192,6 +239,7 @@ def ServerCore {
 					self.stats.droppedStaleChallenge += 1
 					return
 				}
+				let addrKey = ServerCore.AddrKey(host, port)
 				if let .Some(rc) = self.recentlyClosed.Get(addrKey) {
 					if rc.0 == nonce && nowMs < rc.1 {
 						self.stats.droppedStaleChallenge += 1
@@ -218,84 +266,6 @@ def ServerCore {
 				self.SendAccept(host, port, nonce, connId)
 				self.events.Push(RudpEvent.Connected(connId))
 			}
-			.Payload{ header: h; records: r } => {
-				_ = r
-				let mapped = match self.addrToConn.Get(addrKey) {
-					.Some(id) => id
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				if h.connId != mapped {
-					self.stats.droppedUnknownConn += 1
-					return
-				}
-				let peerPtr = match self.peers.Get(mapped) {
-					.Some(peer) => peer
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				let delivered = peerPtr.OnPacket(pkt, nowMs)
-				var i: I64 = 0
-				for i < delivered.Len() {
-					self.events.Push(RudpEvent.Message(mapped, delivered[i].0, delivered[i].1))
-					i += 1
-				}
-			}
-			.KeepAlive{ header: h } => {
-				let mapped = match self.addrToConn.Get(addrKey) {
-					.Some(id) => id
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				if h.connId != mapped {
-					self.stats.droppedUnknownConn += 1
-					return
-				}
-				let peerPtr = match self.peers.Get(mapped) {
-					.Some(peer) => peer
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				let delivered = peerPtr.OnPacket(pkt, nowMs)
-				var i: I64 = 0
-				for i < delivered.Len() {
-					self.events.Push(RudpEvent.Message(mapped, delivered[i].0, delivered[i].1))
-					i += 1
-				}
-			}
-			.Disconnect{ header: h; reason } => {
-				let mapped = match self.addrToConn.Get(addrKey) {
-					.Some(id) => id
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				if h.connId != mapped {
-					self.stats.droppedUnknownConn += 1
-					return
-				}
-				let peerPtr = match self.peers.Get(mapped) {
-					.Some(peer) => peer
-					.None => {
-						self.stats.droppedUnknownConn += 1
-						return
-					}
-				}
-				let nonce = peerPtr.clientNonce
-				_ = self.peers.Delete(mapped)
-				_ = self.addrToConn.Delete(addrKey)
-				self.recentlyClosed.Set(addrKey, .(nonce, nowMs + self.opts.challengeTtlMs))
-				self.events.Push(RudpEvent.Disconnected(mapped, DisconnectReason.RemoteClose(reason)))
-			}
 			_ => {
 				self.stats.droppedMalformed += 1
 			}
@@ -304,40 +274,39 @@ def ServerCore {
 
 	/// Advances timers and builds outgoing packets for all live peers.
 	pub fun Update(var self, nowMs: I64) {
-		let ids = self.peers.Keys()
-		var i: I64 = 0
-		for i < ids.Len() {
-			let id = ids[i]
-			match self.peers.Get(id) {
-				.Some(peer) => {
-					if peer.IsTimedOut(nowMs) {
-						let addrKey = ServerCore.AddrKey(peer.host, peer.port)
-						_ = self.peers.Delete(id)
-						_ = self.addrToConn.Delete(addrKey)
-						self.events.Push(RudpEvent.Disconnected(id, DisconnectReason.Timeout))
-					} else {
-						let pkts = peer.BuildOutgoing(nowMs)
-						var p: I64 = 0
-						for p < pkts.Len() {
-							self.PushPacket(peer.host, peer.port, pkts[p])
-							p += 1
+		if self.peers.Len() > 0 {
+			let ids = self.peers.Keys()
+			var i: I64 = 0
+			for i < ids.Len() {
+				let id = ids[i]
+				match self.peers.Get(id) {
+					.Some(peer) => {
+						if nowMs - peer.lastRecvMs >= peer.opts.timeoutMs {
+							let addrKey = ServerCore.AddrKey(peer.host, peer.port)
+							_ = self.peers.Delete(id)
+							_ = self.addrToConn.Delete(addrKey)
+							self.events.Push(RudpEvent.Disconnected(id, DisconnectReason.Timeout))
+						} else {
+							peer.BuildOutgoingInto(nowMs, self.outgoing)
 						}
 					}
+					.None => {}
 				}
-				.None => {}
+				i += 1
 			}
-			i += 1
 		}
-		let closedKeys = self.recentlyClosed.Keys()
-		var k: I64 = 0
-		for k < closedKeys.Len() {
-			let key = closedKeys[k]
-			if let .Some(rc) = self.recentlyClosed.Get(key) {
-				if nowMs >= rc.1 {
-					_ = self.recentlyClosed.Delete(key)
+		if self.recentlyClosed.Len() > 0 {
+			let closedKeys = self.recentlyClosed.Keys()
+			var k: I64 = 0
+			for k < closedKeys.Len() {
+				let key = closedKeys[k]
+				if let .Some(rc) = self.recentlyClosed.Get(key) {
+					if nowMs >= rc.1 {
+						_ = self.recentlyClosed.Delete(key)
+					}
 				}
+				k += 1
 			}
-			k += 1
 		}
 	}
 

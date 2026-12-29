@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/rudp" = "0.1.8"
+"lin-community/rudp" = "0.1.10"
 ```
 
 ```bash
@@ -229,7 +229,14 @@ lin test --no-cache --race .
 lin bench . --samples 5 --time 200ms
 ```
 
-性能基准数据请在目标平台自行运行上述 `lin bench` 命令获取。
+性能基准（Apple Silicon `aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`）：
+
+| 基准项 | `0.1.9` | `0.1.10` | 加速比 | 吞吐（`0.1.10`） | 内存 / 分配（`0.1.10`） |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchPeerBuildOutgoing64Reliable` | `34.0 us`（`14.6 KB / 42a`） | `11.9 us` | **2.86x** | `512.3 MB/s` | `11.1 KB / 30a` |
+| `BenchCoreRoundTrip1000Msgs` | `2.0 ms`（`614.0 KB / 6726a`） | `950.2 us` | **2.10x** | `2.0 MB/s` | `564.7 KB / 6504a` |
+| `BenchWireEncodePayload10x100B` | `1.3 us`（`713.3 MB/s`） | `1.0 us` | **1.30x** | `934.0 MB/s` | `1.3 KB / 2a` |
+| `BenchWireDecodePayload10x100B` | `2.8 us`（`3.1 KB / 22a`） | `2.7 us` | **1.04x** | `352.3 MB/s` | `2.0 KB / 22a` |
 
 ## 许可证
 

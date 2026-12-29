@@ -28,6 +28,7 @@ pub enum ChannelKind {
 
 def ChannelKind {
 	/// Encodes this channel kind as its wire byte (`0..3`).
+	@Inline
 	pub fun ToByte(self) -> U8 {
 		match self {
 			.Unreliable => 0 as U8
@@ -38,6 +39,7 @@ def ChannelKind {
 	}
 
 	/// Returns `true` for `ReliableOrdered` and `ReliableUnordered`.
+	@Inline
 	pub fun IsReliable(self) -> Bool {
 		match self {
 			.Unreliable => false
@@ -195,6 +197,7 @@ def RudpOptions {
 	}
 
 	/// Returns the largest application message payload in bytes (`maxDatagramBytes - 22`).
+	@Inline
 	pub fun MaxMessageBytes(self) -> I64 {
 		self.maxDatagramBytes - 22
 	}

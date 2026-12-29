@@ -47,16 +47,24 @@ def ReliableSender {
 		}
 	}
 
-	fun InFlight(self) -> I64 {
-		(self.nextId as I64 - self.baseId as I64 + 65536) % 65536
+	@Inline
+	fun InFlightRef(var self) -> I64 {
+		self.nextId as I64 - self.baseId as I64 + 65536 & 0xFFFF
 	}
 
+	@Inline
+	fun InFlight(self) -> I64 {
+		self.nextId as I64 - self.baseId as I64 + 65536 & 0xFFFF
+	}
+
+	@Inline
 	fun BacklogCount(self) -> I64 {
 		self.backlog.Len() - self.backlogHead
 	}
 
+	@Inline
 	fun Allocate(var self, msgId: U16, data: List[U8]) {
-		let slot = msgId as I64 % RELIABLE_RING
+		let slot = (msgId as I64) & 255
 		self.used[slot] = 1 as U8
 		self.slotIds[slot] = msgId
 		self.slotData[slot] = data
@@ -66,7 +74,8 @@ def ReliableSender {
 	}
 
 	fun RefillFromBacklog(var self) {
-		for self.InFlight() < RELIABLE_WINDOW && self.backlogHead < self.backlog.Len() {
+		for (self.nextId as I64 - self.baseId as I64 + 65536 & 0xFFFF) < RELIABLE_WINDOW &&
+				self.backlogHead < self.backlog.Len() {
 			let data = self.backlog[self.backlogHead]
 			self.backlogHead += 1
 			let msgId = self.nextId
@@ -89,11 +98,12 @@ def ReliableSender {
 
 	/// Copies `data` into the reliable window, or into the backlog when the window is full.
 	pub fun Enqueue(var self, data: List[U8]) -> Unit ! RudpError {
-		if self.InFlight() >= RELIABLE_WINDOW && self.BacklogCount() >= self.maxPending {
+		let inFlight = self.nextId as I64 - self.baseId as I64 + 65536 & 0xFFFF
+		if inFlight >= RELIABLE_WINDOW && self.backlog.Len() - self.backlogHead >= self.maxPending {
 			return .Err(RudpError.New(.Backpressure, "reliable channel backlog is full"))
 		}
 		let copy = WireCopyBytes(data)
-		if self.InFlight() < RELIABLE_WINDOW {
+		if inFlight < RELIABLE_WINDOW {
 			let msgId = self.nextId
 			self.nextId = (self.nextId as I64 + 1 & 0xFFFF) as U16
 			self.Allocate(msgId, copy)
@@ -103,6 +113,7 @@ def ReliableSender {
 		.Ok(.())
 	}
 
+	@Inline
 	fun SlotDue(self, slot: I64, nowMs: I64, rtoMs: I64, maxRtoMs: I64) -> Bool {
 		if self.slotSent[slot] == 0 {
 			return true
@@ -121,17 +132,38 @@ def ReliableSender {
 	}
 
 	/// Appends unsent or retransmit-due messages for `ch` directly into `out` in a single pass.
-	fun CollectDueInto(self, ch: I64, nowMs: I64, rtoMs: I64, maxRtoMs: I64, out: List[PeerCandidate]) {
+	/// Takes `var self` to avoid copying the 5 KB `ReliableSender` ring arrays by value.
+	fun CollectDueInto(var self, ch: I64, nowMs: I64, rtoMs: I64, maxRtoMs: I64, out: List[PeerCandidate]) {
+		if self.baseId == self.nextId {
+			return
+		}
 		let count = self.nextId as I64 - self.baseId as I64 + 65536 & 0xFFFF
+		let baseI = self.baseId as I64
 		var i: I64 = 0
 		for i < count {
-			let id = (self.baseId as I64 + i & 0xFFFF) as U16
+			let id = (baseI + i & 0xFFFF) as U16
 			let slot = (id as I64) & 255
-			if self.used[slot] != 0 && self.slotIds[slot] == id && self.SlotDue(slot, nowMs, rtoMs, maxRtoMs) {
-				out.Push(PeerCandidate{
-					reliable: true
-					record: MessageRecord{ channel: ch; msgId: id; data: self.slotData[slot] }
-				})
+			if self.used[slot] != 0 && self.slotIds[slot] == id {
+				var due = self.slotSent[slot] == 0
+				if !due {
+					let resend = self.slotResend[slot]
+					var wait = rtoMs
+					var n: I64 = 0
+					for n < resend && wait < maxRtoMs {
+						wait = wait * 2
+						n += 1
+					}
+					if wait > maxRtoMs {
+						wait = maxRtoMs
+					}
+					due = nowMs - self.slotLastSentMs[slot] >= wait
+				}
+				if due {
+					out.Push(PeerCandidate{
+						reliable: true
+						record: MessageRecord{ channel: ch; msgId: id; data: self.slotData[slot] }
+					})
+				}
 			}
 			i += 1
 		}
@@ -169,7 +201,7 @@ def ReliableSender {
 
 	/// Records that `msgId` was sent at `nowMs`, incrementing its resend count after the first send.
 	pub fun MarkSent(var self, msgId: U16, nowMs: I64) {
-		let slot = msgId as I64 % RELIABLE_RING
+		let slot = (msgId as I64) & 255
 		if self.used[slot] != 0 && self.slotIds[slot] == msgId {
 			if self.slotSent[slot] != 0 {
 				self.slotResend[slot] += 1
@@ -180,27 +212,39 @@ def ReliableSender {
 		}
 	}
 
-	/// Returns whether `msgId` is currently in the window and has already been sent at least once.
-	fun HasSent(self, msgId: U16) -> Bool {
-		let slot = msgId as I64 % RELIABLE_RING
-		self.used[slot] != 0 && self.slotIds[slot] == msgId && self.slotSent[slot] != 0
+	/// Single-lookup combined `HasSent` + `MarkSent`, returning `true` if this was a retransmission.
+	fun MarkSentReturnWasResend(var self, msgId: U16, nowMs: I64) -> Bool {
+		let slot = (msgId as I64) & 255
+		if self.used[slot] != 0 && self.slotIds[slot] == msgId {
+			let wasSent = self.slotSent[slot] != 0
+			if wasSent {
+				self.slotResend[slot] += 1
+			} else {
+				self.slotSent[slot] = 1 as U8
+			}
+			self.slotLastSentMs[slot] = nowMs
+			return wasSent
+		}
+		false
 	}
 
 	/// Marks `msgId` acknowledged, advances the window base, and refills from the backlog.
 	pub fun MarkAcked(var self, msgId: U16) {
-		let slot = msgId as I64 % RELIABLE_RING
+		let slot = (msgId as I64) & 255
 		if self.used[slot] != 0 && self.slotIds[slot] == msgId {
 			self.used[slot] = 0 as U8
 			self.slotData[slot] = self.emptyData
 		}
 		for self.baseId != self.nextId {
-			let baseSlot = self.baseId as I64 % RELIABLE_RING
+			let baseSlot = (self.baseId as I64) & 255
 			if self.used[baseSlot] != 0 {
 				break
 			}
 			self.baseId = (self.baseId as I64 + 1 & 0xFFFF) as U16
 		}
-		self.RefillFromBacklog()
+		if self.backlogHead < self.backlog.Len() {
+			self.RefillFromBacklog()
+		}
 	}
 
 	/// Returns window in-flight plus backlog message count.
@@ -250,6 +294,42 @@ def OrderedReceiver {
 				if self.used[slot] != 0 && self.ids[slot] == self.expectedId {
 					self.used[slot] = 0u8
 					out.Push(.(ch, self.datas[slot]))
+					self.datas[slot] = self.emptyData
+					self.expectedId = (self.expectedId as I64 + 1 & 0xFFFF) as U16
+					delivered += 1
+				} else {
+					break
+				}
+			}
+			return delivered
+		}
+		if SeqGreater(msgId, self.expectedId) {
+			let diff = msgI - expectedI + 65536 & 0xFFFF
+			if diff < RELIABLE_WINDOW {
+				let slot = msgI & 255
+				if self.used[slot] == 0 || self.ids[slot] != msgId {
+					self.used[slot] = 1u8
+					self.ids[slot] = msgId
+					self.datas[slot] = data
+				}
+			}
+		}
+		0
+	}
+
+	/// Accepts one message and appends all now-contiguous messages directly into `out` as `RudpEvent.Message`.
+	fun ReceiveIntoEvents(var self, msgId: U16, data: List[U8], connId: U32, ch: I64, out: List[RudpEvent]) -> I64 {
+		let expectedI = self.expectedId as I64
+		let msgI = msgId as I64
+		if msgId == self.expectedId {
+			out.Push(RudpEvent.Message(connId, ch, data))
+			var delivered: I64 = 1
+			self.expectedId = (expectedI + 1 & 0xFFFF) as U16
+			for {
+				let slot = (self.expectedId as I64) & 255
+				if self.used[slot] != 0 && self.ids[slot] == self.expectedId {
+					self.used[slot] = 0u8
+					out.Push(RudpEvent.Message(connId, ch, self.datas[slot]))
 					self.datas[slot] = self.emptyData
 					self.expectedId = (self.expectedId as I64 + 1 & 0xFFFF) as U16
 					delivered += 1
@@ -324,7 +404,7 @@ def UnorderedReceiver {
 
 	/// Returns `true` when `msgId` has not been seen in the ring; `false` for a duplicate.
 	pub fun Receive(var self, msgId: U16) -> Bool {
-		let slot = msgId as I64 % UNORDERED_RING
+		let slot = (msgId as I64) & 1023
 		if self.used[slot] != 0 && self.ids[slot] == msgId {
 			return false
 		}
