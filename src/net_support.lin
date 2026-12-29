@@ -4,6 +4,9 @@
 
 import std.net
 
+/// Maximum number of pre-allocated batch receive slots per UDP driver (`16 * 65535 ≈ 1 MiB`).
+const UDP_BATCH_SLOTS: I64 = 16
+
 /// Resolves `host` and returns its preferred IP address (IPv4 first for
 /// dual-stack hostnames, preserving IPv4 compatibility).
 fun NetResolveHost(host: String) -> net.IpAddr ! RudpError {
@@ -40,4 +43,27 @@ fun NetDatagramAddr(host: String, port: I64) -> ?net.SocketAddr {
 		return .None
 	}
 	net.SocketAddr.FromHostPort(host, port as U16)
+}
+
+/// Ensures `bufs` has at least `count` reusable receive buffers and clears slots `0..count`.
+fun NetPrepareBatchRecvBufs(bufs: List[List[U8]], count: I64) {
+	for bufs.Len() < count {
+		bufs.Push(List[U8].WithCapacity(UDP_RECV_BUF_BYTES))
+	}
+	var i: I64 = 0
+	for i < count {
+		bufs[i].Clear()
+		i += 1
+	}
+}
+
+/// Computes the batch slot count clamped to `[1, UDP_BATCH_SLOTS]`.
+fun NetBatchSlotCount(batchMax: I64) -> I64 {
+	if batchMax <= 1 {
+		return 1
+	}
+	if batchMax > UDP_BATCH_SLOTS {
+		return UDP_BATCH_SLOTS
+	}
+	batchMax
 }

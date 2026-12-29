@@ -1,4 +1,5 @@
-//! `std.net.UdpSocket` driver for `ClientCore` (single-owner, blocking-with-timeout poll model).
+//! `std.net.UdpSocket` driver for `ClientCore` (single-owner, batch UDP `SendBatch`/`RecvBatch`
+//! + GSO/GRO capabilities, blocking-with-timeout poll model).
 
 @file:When(BuildTarget.HAS_NET)
 
@@ -14,6 +15,9 @@ pub struct RudpClient {
 	closed: Bool
 	recvBuf: List[U8] = List[U8].New()
 	serverAddr: net.SocketAddr = net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 0u16)
+	rxBufs: List[List[U8]] = List[List[U8]].New()
+	rxMeta: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].New()
+	connected: Bool = false
 }
 
 fun ClientReasonText(reason: DisconnectReason) -> String {
@@ -35,9 +39,9 @@ fun ClientReasonText(reason: DisconnectReason) -> String {
 }
 
 def RudpClient {
-	/// Resolves `host` (IPv4 or IPv6), binds a wildcard socket of the matching
-	/// address family on an ephemeral port, creates the core, and queues the
-	/// initial request.
+	/// Resolves `host` (IPv4 or IPv6), binds and connects a UDP socket of the matching
+	/// address family on an ephemeral port (enabling `SendBatch`/`RecvBatch` and UDP GSO),
+	/// creates the core, and queues the initial request.
 	pub fun Connect(host: String, port: I64, opts: RudpOptions) -> RudpClient ! RudpError {
 		try NetValidatePort(port)
 		let seed = match rand.U64() {
@@ -56,12 +60,23 @@ def RudpClient {
 			.Ok(s) => s
 			.Err(err) => return .Err(RudpError.New(.Bind, err.ToString()))
 		}
+		let isConnected = match sock.Connect(serverAddr) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
 		let core = match ClientCore.New(opts, serverHost, port, seed) {
 			.Ok(c) => c
 			.Err(e) => {
 				sock.Close()
 				return .Err(e)
 			}
+		}
+		let slotCount = NetBatchSlotCount(opts.recvBatchMax)
+		let rxBufs = List[List[U8]].WithCapacity(slotCount)
+		var bi: I64 = 0
+		for bi < slotCount {
+			rxBufs.Push(List[U8].WithCapacity(UDP_RECV_BUF_BYTES))
+			bi += 1
 		}
 		var client = RudpClient{
 			sock: sock
@@ -70,6 +85,9 @@ def RudpClient {
 			closed: false
 			recvBuf: List[U8].WithCapacity(UDP_RECV_BUF_BYTES)
 			serverAddr: serverAddr
+			rxBufs: rxBufs
+			rxMeta: List[net.UdpRecvMeta].WithCapacity(slotCount)
+			connected: isConnected
 		}
 		let nowMs = client.epoch.Elapsed().AsMillis()
 		client.core.Connect(nowMs)
@@ -103,21 +121,111 @@ def RudpClient {
 		.Err(RudpError.New(.NotConnected, "unreachable"))
 	}
 
-	fun SendPending(var self) {
-		let out = self.core.TakeOutgoing()
-		var i: I64 = 0
-		for i < out.Len() {
-			let d = out[i]
-			match self.sock.SendTo(d.data.AsSlice(), self.serverAddr) {
-				.Ok(_) => {}
-				.Err(_) => {}
-			}
-			i += 1
+	/// Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "client is closed"))
+		}
+		match self.sock.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(RudpError.New(.Io, "udp capabilities failed: " + e.ToString()))
 		}
 	}
 
-	/// Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
-	/// updates the core/timers, sends pending outgoing datagrams, and returns new events.
+	/// Configures UDP Generic Segmentation Offload segment size in bytes (`0` disables GSO; range `0..=65535`).
+	pub fun SetUdpGsoSegmentSize(var self, segSize: I64) -> Unit ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "client is closed"))
+		}
+		match self.sock.SetUdpGsoSegmentSize(segSize) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(RudpError.New(.Io, "udp set GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries the current UDP GSO segment size in bytes (`0` when disabled).
+	pub fun UdpGsoSegmentSize(self) -> I64 ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "client is closed"))
+		}
+		match self.sock.UdpGsoSegmentSize() {
+			.Ok(sz) => .Ok(sz)
+			.Err(e) => .Err(RudpError.New(.Io, "udp get GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Enables or disables UDP Generic Receive Offload (`UDP_GRO`).
+	pub fun SetUdpGro(var self, enabled: Bool) -> Unit ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "client is closed"))
+		}
+		match self.sock.SetUdpGro(enabled) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(RudpError.New(.Io, "udp set GRO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries whether UDP GRO is currently enabled on this socket.
+	pub fun UdpGro(self) -> Bool ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "client is closed"))
+		}
+		match self.sock.UdpGro() {
+			.Ok(en) => .Ok(en)
+			.Err(e) => .Err(RudpError.New(.Io, "udp get GRO failed: " + e.ToString()))
+		}
+	}
+
+	fun SendPending(var self) {
+		let out = self.core.TakeOutgoing()
+		let total = out.Len()
+		if total == 0 {
+			return
+		}
+		if self.connected {
+			let slices = List[Slice[U8]].WithCapacity(total)
+			var i: I64 = 0
+			for i < total {
+				slices.Push(out[i].data.AsSlice())
+				i += 1
+			}
+			var sent: I64 = 0
+			for sent < total {
+				match self.sock.SendBatch(slices.AsSlice()[sent..total]) {
+					.Ok(n) => {
+						if n <= 0 {
+							break
+						}
+						sent += n
+					}
+					.Err(_) => break
+				}
+			}
+			return
+		}
+		let dgrams = List[net.UdpDatagram].WithCapacity(total)
+		var i: I64 = 0
+		for i < total {
+			dgrams.Push(net.UdpDatagram{ data: out[i].data.AsSlice(); addr: self.serverAddr })
+			i += 1
+		}
+		var sent: I64 = 0
+		for sent < total {
+			match self.sock.SendToBatch(dgrams.AsSlice()[sent..total]) {
+				.Ok(n) => {
+					if n <= 0 {
+						break
+					}
+					sent += n
+				}
+				.Err(_) => break
+			}
+		}
+	}
+
+	/// Receives up to `recvBatchMax` datagrams via `RecvBatch`/`RecvFromBatch`
+	/// (waiting at most `timeoutMs` for the first), updates the core/timers, sends
+	/// pending outgoing datagrams in a batch, and returns new events.
 	pub fun Poll(var self, timeoutMs: I64) -> List[RudpEvent] ! RudpError {
 		if self.closed {
 			return .Err(RudpError.New(.Closed, "client is closed"))
@@ -126,31 +234,69 @@ def RudpClient {
 		var n: I64 = 0
 		let maxBytes = self.core.opts.maxDatagramBytes
 		let batchMax = self.core.opts.recvBatchMax
-		for {
+		let slotCount = NetBatchSlotCount(batchMax)
+		let peerHost = self.serverAddr.ip.ToString()
+		let peerPort = self.serverAddr.port as I64
+		for n < batchMax {
+			let rem = batchMax - n
+			let chunk = if rem < slotCount { rem } else { slotCount }
 			let wait = if first {
 				if timeoutMs > 1 { timeoutMs } else { 1 }
 			} else {
 				1
 			}
 			self.sock.SetReadTimeout(time.Duration.FromMillis(wait))
-			// Full-size receive buffer preserves Windows/SOL semantics: oversize
+			// Full-size receive buffers preserve Windows/SOL semantics: oversize
 			// datagrams are observed and dropped instead of truncated.
-			self.recvBuf.Clear()
-			match self.sock.RecvFrom(self.recvBuf, UDP_RECV_BUF_BYTES) {
-				.Ok(pkt) => {
-					let nowMs = self.epoch.Elapsed().AsMillis()
-					if pkt.n <= maxBytes {
-						let data = WireCopyRange(self.recvBuf, 0, pkt.n)
-						self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
+			NetPrepareBatchRecvBufs(self.rxBufs, chunk)
+			if self.connected {
+				match self.sock.RecvBatch(self.rxBufs.AsSlice()[0..chunk], UDP_RECV_BUF_BYTES) {
+					.Ok(got) => {
+						if got <= 0 {
+							break
+						}
+						let nowMs = self.epoch.Elapsed().AsMillis()
+						var j: I64 = 0
+						for j < got {
+							let pktLen = self.rxBufs[j].Len()
+							if pktLen <= maxBytes {
+								let data = WireCopyRange(self.rxBufs[j], 0, pktLen)
+								self.core.HandleDatagram(peerHost, peerPort, data, nowMs)
+							}
+							j += 1
+						}
+						n += got
+						first = false
+						if got < chunk {
+							break
+						}
 					}
-					n += 1
-					first = false
-					if n >= batchMax {
-						break
-					}
+					.Err(_) => break
 				}
-				.Err(_) => {
-					break
+			} else {
+				self.rxMeta.Clear()
+				match self.sock.RecvFromBatch(self.rxBufs.AsSlice()[0..chunk], UDP_RECV_BUF_BYTES, self.rxMeta) {
+					.Ok(got) => {
+						if got <= 0 {
+							break
+						}
+						let nowMs = self.epoch.Elapsed().AsMillis()
+						var j: I64 = 0
+						for j < got && j < self.rxMeta.Len() {
+							let pkt = self.rxMeta[j]
+							if pkt.n <= maxBytes {
+								let data = WireCopyRange(self.rxBufs[j], 0, pkt.n)
+								self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
+							}
+							j += 1
+						}
+						n += got
+						first = false
+						if got < chunk {
+							break
+						}
+					}
+					.Err(_) => break
 				}
 			}
 		}

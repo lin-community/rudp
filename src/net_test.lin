@@ -481,3 +481,143 @@ fun TestDriverStructLiteralDefaultsCompatibility(t: ^testing.Test) {
 	client.Close()
 	server.Close()
 }
+
+@Test
+@When(BuildTarget.HAS_NET)
+fun TestLoopbackBatchBurstAndCapabilities(t: ^testing.Test) {
+	var opts = RudpOptions.Default()
+	opts.maxPacketsPerUpdate = 32
+	opts.recvBurstPackets = 128
+	opts.recvPacketsPerSec = 1024
+	opts.recvBatchMax = 64
+
+	var server = NetTestBindServer(t, "127.0.0.1", opts)
+	let port = server.Port()
+	var client = NetTestConnectClient(t, "127.0.0.1", port, opts)
+	defer {
+		client.Close()
+		server.Close()
+	}
+
+	// Probe Lin 0.22.0-rc.1 UDP batch/GSO/GRO capabilities on both endpoints.
+	match server.Capabilities() {
+		.Ok(caps) => {
+			if caps.gso {
+				t.Assert(server.SetUdpGsoSegmentSize(0).IsOk(), "server GSO disable should succeed when supported")
+				match server.UdpGsoSegmentSize() {
+					.Ok(sz) => t.Equal(sz, 0)
+					.Err(e) => t.Fail("server UdpGsoSegmentSize failed: " + e.ToString())
+				}
+			}
+			if caps.gro {
+				t.Assert(server.SetUdpGro(false).IsOk(), "server GRO disable should succeed when supported")
+				match server.UdpGro() {
+					.Ok(en) => t.Equal(en, false)
+					.Err(e) => t.Fail("server UdpGro failed: " + e.ToString())
+				}
+			}
+		}
+		.Err(e) => t.Fail("server Capabilities failed: " + e.ToString())
+	}
+	match client.Capabilities() {
+		.Ok(caps) => {
+			if caps.gso {
+				t.Assert(client.SetUdpGsoSegmentSize(0).IsOk(), "client GSO disable should succeed when supported")
+				match client.UdpGsoSegmentSize() {
+					.Ok(sz) => t.Equal(sz, 0)
+					.Err(e) => t.Fail("client UdpGsoSegmentSize failed: " + e.ToString())
+				}
+			}
+			if caps.gro {
+				t.Assert(client.SetUdpGro(false).IsOk(), "client GRO disable should succeed when supported")
+				match client.UdpGro() {
+					.Ok(en) => t.Equal(en, false)
+					.Err(e) => t.Fail("client UdpGro failed: " + e.ToString())
+				}
+			}
+		}
+		.Err(e) => t.Fail("client Capabilities failed: " + e.ToString())
+	}
+
+	let connId = NetTestPumpConnect(t, var server, var client)
+	t.Assert(connId != 0 as U32, "burst handshake should complete")
+
+	// Send 32 multi-hundred-byte reliable messages in a single burst so SendBatch/RecvFromBatch
+	// transmit and receive multiple UDP datagrams per Flush/Poll call.
+	let burstCount: I64 = 32
+	var i: I64 = 0
+	for i < burstCount {
+		let payload = List[U8].WithCapacity(300)
+		payload.Push(((i >> 8) & 0xFF) as U8)
+		payload.Push((i & 0xFF) as U8)
+		var b: I64 = 2
+		for b < 300 {
+			payload.Push((i + b & 0xFF) as U8)
+			b += 1
+		}
+		match client.Send(0, payload) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("client burst send failed: " + e.ToString())
+		}
+		i += 1
+	}
+	match client.Flush() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client burst flush failed: " + e.ToString())
+	}
+
+	let echoed: List[I64] = []
+	var serverGot: I64 = 0
+	var ticks: I64 = 0
+	for ticks < 300 && echoed.Len() < burstCount {
+		match server.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(cid, ch, data) => {
+							serverGot += 1
+							match server.Send(cid, ch, data) {
+								.Ok(_) => {}
+								.Err(err) => t.Fail("server burst echo failed: " + err.ToString())
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("server burst poll failed: " + err.ToString())
+		}
+		match server.Flush() {
+			.Ok(_) => {}
+			.Err(err) => t.Fail("server burst flush failed: " + err.ToString())
+		}
+		match client.Poll(2) {
+			.Ok(evs) => {
+				var e: I64 = 0
+				for e < evs.Len() {
+					match evs[e] {
+						.Message(_, ch, data) => {
+							if ch == 0 && data.Len() == 300 {
+								let idx = ((data[0] as I64) << 8) | (data[1] as I64)
+								echoed.Push(idx)
+							}
+						}
+						_ => {}
+					}
+					e += 1
+				}
+			}
+			.Err(err) => t.Fail("client burst poll failed: " + err.ToString())
+		}
+		ticks += 1
+	}
+	t.Equal(serverGot, burstCount)
+	t.Equal(echoed.Len(), burstCount)
+	var k: I64 = 0
+	for k < echoed.Len() {
+		t.Equal(echoed[k], k)
+		k += 1
+	}
+}

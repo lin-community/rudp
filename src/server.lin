@@ -1,4 +1,5 @@
-//! `std.net.UdpSocket` driver for `ServerCore` (single-owner, blocking-with-timeout poll model).
+//! `std.net.UdpSocket` driver for `ServerCore` (single-owner, batch UDP `SendToBatch`/`RecvFromBatch`
+//! + GSO/GRO capabilities, blocking-with-timeout poll model).
 
 @file:When(BuildTarget.HAS_NET)
 
@@ -13,6 +14,8 @@ pub struct RudpServer {
 	epoch: time.Instant
 	closed: Bool
 	recvBuf: List[U8] = List[U8].New()
+	rxBufs: List[List[U8]] = List[List[U8]].New()
+	rxMeta: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].New()
 }
 
 def RudpServer {
@@ -39,12 +42,21 @@ def RudpServer {
 				return .Err(e)
 			}
 		}
+		let slotCount = NetBatchSlotCount(opts.recvBatchMax)
+		let rxBufs = List[List[U8]].WithCapacity(slotCount)
+		var bi: I64 = 0
+		for bi < slotCount {
+			rxBufs.Push(List[U8].WithCapacity(UDP_RECV_BUF_BYTES))
+			bi += 1
+		}
 		.Ok(RudpServer{
 			sock: sock
 			core: core
 			epoch: time.Instant.Now()
 			closed: false
 			recvBuf: List[U8].WithCapacity(UDP_RECV_BUF_BYTES)
+			rxBufs: rxBufs
+			rxMeta: List[net.UdpRecvMeta].WithCapacity(slotCount)
 		})
 	}
 
@@ -53,26 +65,98 @@ def RudpServer {
 		self.sock.Port() as I64
 	}
 
+	/// Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "server is closed"))
+		}
+		match self.sock.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(RudpError.New(.Io, "udp capabilities failed: " + e.ToString()))
+		}
+	}
+
+	/// Configures UDP Generic Segmentation Offload segment size in bytes (`0` disables GSO; range `0..=65535`).
+	pub fun SetUdpGsoSegmentSize(var self, segSize: I64) -> Unit ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "server is closed"))
+		}
+		match self.sock.SetUdpGsoSegmentSize(segSize) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(RudpError.New(.Io, "udp set GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries the current UDP GSO segment size in bytes (`0` when disabled).
+	pub fun UdpGsoSegmentSize(self) -> I64 ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "server is closed"))
+		}
+		match self.sock.UdpGsoSegmentSize() {
+			.Ok(sz) => .Ok(sz)
+			.Err(e) => .Err(RudpError.New(.Io, "udp get GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Enables or disables UDP Generic Receive Offload (`UDP_GRO`).
+	pub fun SetUdpGro(var self, enabled: Bool) -> Unit ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "server is closed"))
+		}
+		match self.sock.SetUdpGro(enabled) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(RudpError.New(.Io, "udp set GRO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries whether UDP GRO is currently enabled on this socket.
+	pub fun UdpGro(self) -> Bool ! RudpError {
+		if self.closed {
+			return .Err(RudpError.New(.Closed, "server is closed"))
+		}
+		match self.sock.UdpGro() {
+			.Ok(en) => .Ok(en)
+			.Err(e) => .Err(RudpError.New(.Io, "udp get GRO failed: " + e.ToString()))
+		}
+	}
+
 	fun SendPending(var self) {
 		let out = self.core.TakeOutgoing()
+		if out.Len() == 0 {
+			return
+		}
+		let dgrams = List[net.UdpDatagram].WithCapacity(out.Len())
 		var i: I64 = 0
 		for i < out.Len() {
 			let d = out[i]
 			match NetDatagramAddr(d.host, d.port) {
-				.Some(addr) => {
-					match self.sock.SendTo(d.data.AsSlice(), addr) {
-						.Ok(_) => {}
-						.Err(_) => self.core.NoteSendError()
-					}
-				}
+				.Some(addr) => dgrams.Push(net.UdpDatagram{ data: d.data.AsSlice(); addr: addr })
 				.None => self.core.NoteSendError()
 			}
 			i += 1
 		}
+		let total = dgrams.Len()
+		var sent: I64 = 0
+		for sent < total {
+			match self.sock.SendToBatch(dgrams.AsSlice()[sent..total]) {
+				.Ok(n) => {
+					if n <= 0 {
+						self.core.NoteSendError()
+						break
+					}
+					sent += n
+				}
+				.Err(_) => {
+					self.core.NoteSendError()
+					break
+				}
+			}
+		}
 	}
 
-	/// Receives up to `recvBatchMax` datagrams (waiting at most `timeoutMs` for the first),
-	/// updates cores/timers, sends pending outgoing datagrams, and returns new events.
+	/// Receives up to `recvBatchMax` datagrams via `RecvFromBatch` (waiting at most `timeoutMs`
+	/// for the first), updates cores/timers, sends pending outgoing datagrams in a batch,
+	/// and returns new events.
 	pub fun Poll(var self, timeoutMs: I64) -> List[RudpEvent] ! RudpError {
 		if self.closed {
 			return .Err(RudpError.New(.Closed, "server is closed"))
@@ -81,28 +165,40 @@ def RudpServer {
 		var n: I64 = 0
 		let maxBytes = self.core.opts.maxDatagramBytes
 		let batchMax = self.core.opts.recvBatchMax
-		for {
+		let slotCount = NetBatchSlotCount(batchMax)
+		for n < batchMax {
+			let rem = batchMax - n
+			let chunk = if rem < slotCount { rem } else { slotCount }
 			let wait = if first {
 				if timeoutMs > 1 { timeoutMs } else { 1 }
 			} else {
 				1
 			}
 			self.sock.SetReadTimeout(time.Duration.FromMillis(wait))
-			// Full-size receive buffer preserves Windows/SOL semantics: oversize
+			// Full-size receive buffers preserve Windows/SOL semantics: oversize
 			// datagrams are observed and dropped instead of truncated.
-			self.recvBuf.Clear()
-			match self.sock.RecvFrom(self.recvBuf, UDP_RECV_BUF_BYTES) {
-				.Ok(pkt) => {
-					let nowMs = self.epoch.Elapsed().AsMillis()
-					if pkt.n > maxBytes {
-						self.core.NoteMalformed()
-					} else {
-						let data = WireCopyRange(self.recvBuf, 0, pkt.n)
-						self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
+			NetPrepareBatchRecvBufs(self.rxBufs, chunk)
+			self.rxMeta.Clear()
+			match self.sock.RecvFromBatch(self.rxBufs.AsSlice()[0..chunk], UDP_RECV_BUF_BYTES, self.rxMeta) {
+				.Ok(got) => {
+					if got <= 0 {
+						break
 					}
-					n += 1
+					let nowMs = self.epoch.Elapsed().AsMillis()
+					var j: I64 = 0
+					for j < got && j < self.rxMeta.Len() {
+						let pkt = self.rxMeta[j]
+						if pkt.n > maxBytes {
+							self.core.NoteMalformed()
+						} else {
+							let data = WireCopyRange(self.rxBufs[j], 0, pkt.n)
+							self.core.HandleDatagram(pkt.from.ip.ToString(), pkt.from.port as I64, data, nowMs)
+						}
+						j += 1
+					}
+					n += got
 					first = false
-					if n >= batchMax {
+					if got < chunk {
 						break
 					}
 				}
