@@ -28,6 +28,7 @@ pub struct RudpError {
 
 def RudpError {
 	/// Creates a new `RudpError` with the given `kind` and `message`.
+	@Cold
 	pub fun New(kind: RudpErrorKind, message: String) -> RudpError {
 		RudpError{ kind: kind; message: message }
 	}

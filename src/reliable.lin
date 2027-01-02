@@ -147,13 +147,14 @@ def ReliableSender {
 				var due = self.slotSent[slot] == 0
 				if !due {
 					let resend = self.slotResend[slot]
-					var wait = rtoMs
-					var n: I64 = 0
-					for n < resend && wait < maxRtoMs {
-						wait = wait * 2
-						n += 1
+					var wait = if resend <= 0 {
+						rtoMs
+					} else if resend >= 20 {
+						maxRtoMs
+					} else {
+						rtoMs << resend
 					}
-					if wait > maxRtoMs {
+					if wait > maxRtoMs || wait < 0 {
 						wait = maxRtoMs
 					}
 					due = nowMs - self.slotLastSentMs[slot] >= wait
